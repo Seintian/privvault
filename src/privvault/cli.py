@@ -112,6 +112,17 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _format_duration(seconds: float) -> str:
+    elapsed = max(0.0, seconds)
+    if elapsed < 60.0:
+        return f"{elapsed:.2f}s"
+    minutes, rem = divmod(elapsed, 60.0)
+    if minutes < 60.0:
+        return f"{int(minutes)}m {rem:04.1f}s"
+    hours, minutes = divmod(minutes, 60.0)
+    return f"{int(hours)}h {int(minutes):02d}m {rem:04.1f}s"
+
+
 def _cmd_encrypt(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
     state = inspect_vault(folder)
@@ -157,7 +168,8 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
             f"(id={result.summary.vault_id[:12]}..., "
             f"encrypted={result.summary.files_processed}, "
             f"skipped={result.summary.files_skipped}, "
-            f"data={_format_bytes(result.summary.total_plaintext_bytes)})."
+            f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+            f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
         )
         return 0
 
@@ -175,7 +187,8 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
         f"(id={lock_result.summary.vault_id[:12]}..., "
         f"encrypted={lock_result.summary.files_processed}, "
         f"skipped={lock_result.summary.files_skipped}, "
-        f"data={_format_bytes(lock_result.summary.total_plaintext_bytes)})."
+        f"data={_format_bytes(lock_result.summary.total_plaintext_bytes)}, "
+        f"elapsed={_format_duration(lock_result.summary.elapsed_seconds)})."
     )
     return 0
 
@@ -197,7 +210,8 @@ def _cmd_decrypt(args: argparse.Namespace) -> int:
         f"Decrypted vault '{folder}' in-place{meta_note}: "
         f"decrypted={result.summary.files_processed}, "
         f"skipped={result.summary.files_skipped}, "
-        f"data={_format_bytes(result.summary.total_plaintext_bytes)}."
+        f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+        f"elapsed={_format_duration(result.summary.elapsed_seconds)}."
     )
     return 0
 
@@ -218,7 +232,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         f"(id={verified.summary.vault_id[:12]}..., "
         f"files={verified.summary.files_processed}, "
         f"chunks={verified.summary.total_chunks}, "
-        f"data={_format_bytes(verified.summary.total_plaintext_bytes)})."
+        f"data={_format_bytes(verified.summary.total_plaintext_bytes)}, "
+        f"elapsed={_format_duration(verified.summary.elapsed_seconds)})."
     )
     return 0
 
@@ -288,7 +303,9 @@ def _cmd_recover(args: argparse.Namespace) -> int:
             result = auth.decrypt_in_place(executor=executor, remove_meta=args.remove_meta)
             print(
                 f"Recovered and decrypted {result.summary.files_processed} file(s) "
-                f"in-place in '{folder}'."
+                f"in-place in '{folder}' "
+                f"(data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+                f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
             )
             return 0
 

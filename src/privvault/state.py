@@ -20,6 +20,7 @@ Any illegal state transition raises `InvalidStateTransitionError`.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -90,6 +91,7 @@ class OperationSummary:
     files_skipped: int
     total_chunks: int
     total_plaintext_bytes: int
+    elapsed_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,7 @@ def _summarize(
     vault_id: str,
     results: list[FileOpResult],
     files_skipped: int,
+    elapsed_seconds: float = 0.0,
 ) -> OperationSummary:
     return OperationSummary(
         vault_id=vault_id,
@@ -150,6 +153,7 @@ def _summarize(
         files_skipped=files_skipped,
         total_chunks=sum(r.chunk_count for r in results),
         total_plaintext_bytes=sum(r.plaintext_bytes for r in results),
+        elapsed_seconds=elapsed_seconds,
     )
 
 
@@ -161,7 +165,9 @@ def _encrypt_remaining_files(
     cipher: CipherStrategy,
     naming: NamingStrategy,
     executor: ExecutionStrategy,
+    started_at: float | None = None,
 ) -> OperationSummary:
+    t0 = started_at if started_at is not None else time.perf_counter()
     all_files = list(walk_vault_regular_files(root))
     to_encrypt: list[Path] = []
     skipped = 0
@@ -175,7 +181,7 @@ def _encrypt_remaining_files(
         lambda p: encrypt_file_in_place(p, root, dek, cipher, naming),
         to_encrypt,
     )
-    return _summarize(manifest.vault_id, results, skipped)
+    return _summarize(manifest.vault_id, results, skipped, time.perf_counter() - t0)
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,7 @@ class UninitializedDir:
         naming = naming_strategy or ObfuscatedNamingStrategy()
         cipher = cipher_strategy or Aes256GcmChunkCipher()
         exec_strat = executor or ParallelThreadExecutor()
+        started_at = time.perf_counter()
 
         with generate_dek() as dek:
             recovery_raw, recovery_key = generate_recovery_key()
@@ -232,6 +239,7 @@ class UninitializedDir:
                 cipher=cipher,
                 naming=naming,
                 executor=exec_strat,
+                started_at=started_at,
             )
             locked_manifest = with_state(initial_manifest, "locked", dek)
             write_manifest_atomic(self.root, locked_manifest)
@@ -358,6 +366,7 @@ class AuthenticatedLockedVault:
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
+        started_at = time.perf_counter()
 
         cleanup_stale_temp_files(self._root)
         all_files = list(walk_vault_regular_files(self._root))
@@ -373,7 +382,9 @@ class AuthenticatedLockedVault:
             lambda p: decrypt_file_in_place(p, self._root, self._dek, cipher, naming),
             to_decrypt,
         )
-        summary = _summarize(self._manifest.vault_id, results, skipped)
+        summary = _summarize(
+            self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
+        )
 
         if remove_meta:
             unlink_file_safe(manifest_path(self._root), missing_ok=True)
@@ -395,6 +406,7 @@ class AuthenticatedLockedVault:
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
+        started_at = time.perf_counter()
 
         all_files = list(walk_vault_regular_files(self._root))
         to_verify: list[Path] = []
@@ -409,7 +421,9 @@ class AuthenticatedLockedVault:
             lambda p: verify_encrypted_file(p, self._root, self._dek, cipher),
             to_verify,
         )
-        summary = _summarize(self._manifest.vault_id, results, skipped)
+        summary = _summarize(
+            self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
+        )
         return VerifiedLockedVault(root=self._root, manifest=self._manifest, summary=summary)
 
     def rotate_password(
@@ -519,6 +533,7 @@ class AuthenticatedUnlockedVault:
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
+        started_at = time.perf_counter()
 
         cleanup_stale_temp_files(self._root)
         summary = _encrypt_remaining_files(
@@ -528,6 +543,7 @@ class AuthenticatedUnlockedVault:
             cipher=cipher,
             naming=naming,
             executor=exec_strat,
+            started_at=started_at,
         )
         locked_manifest = with_state(self._manifest, "locked", self._dek)
         write_manifest_atomic(self._root, locked_manifest)
