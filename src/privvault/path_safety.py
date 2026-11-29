@@ -33,8 +33,8 @@ def validate_safe_filename(name: str) -> str:
     return name
 
 
-def validate_safe_relative_path(rel_path: str, vault_root: Path) -> Path:
-    """Validate a POSIX-style relative path and ensure it resolves inside `vault_root`."""
+def normalize_relative_path(rel_path: str) -> str:
+    """Validate and normalize a Windows or POSIX relative path to canonical POSIX (`/`)."""
     if not rel_path:
         raise PathSafetyError("Relative path must not be empty.")
     if "\x00" in rel_path:
@@ -54,6 +54,13 @@ def validate_safe_relative_path(rel_path: str, vault_root: Path) -> Path:
         raise PathSafetyError(f"Path attempts directory traversal: {rel_path!r}")
     if any(":" in p for p in parts):
         raise PathSafetyError(f"Path contains unsafe drive/stream colon syntax: {rel_path!r}")
+    return "/".join(parts)
+
+
+def validate_safe_relative_path(rel_path: str, vault_root: Path) -> Path:
+    """Validate a Windows or POSIX relative path and ensure it resolves inside `vault_root`."""
+    normalized = normalize_relative_path(rel_path)
+    parts = normalized.split("/")
 
     root_resolved = vault_root.resolve()
     target = (root_resolved.joinpath(*parts)).resolve()
@@ -109,6 +116,22 @@ def replace_file_safe(src: Path, dst: Path) -> None:
             os.replace(src, dst)
         else:
             raise
+
+
+def fsync_dir_safe(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX systems (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def cleanup_stale_temp_files(vault_root: Path) -> int:

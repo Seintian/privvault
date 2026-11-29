@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import os
 import sys
@@ -147,7 +148,8 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
             sheet = format_recovery_sheet(folder, result.summary.vault_id, result.recovery_key)
             rec_path.write_text(sheet, encoding="utf-8")
             if os.name != "nt":
-                os.chmod(rec_path, 0o600)
+                with contextlib.suppress(OSError):
+                    os.chmod(rec_path, 0o600)
             print(f"Recovery sheet saved to: {rec_path}")
 
         print(

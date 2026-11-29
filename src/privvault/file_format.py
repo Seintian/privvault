@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from privvault.errors import FormatError, IntegrityError
 from privvault.path_safety import (
     TEMP_FILE_PREFIX,
+    normalize_relative_path,
     replace_file_safe,
     unlink_file_safe,
     validate_safe_filename,
@@ -162,14 +163,19 @@ def _decrypt_and_validate_metadata(
 
     try:
         parsed = json.loads(raw_meta.decode("utf-8"))
-        name = str(parsed["name"])
-        rel_path = str(parsed["rel_path"])
+        if not isinstance(parsed, dict):
+            raise ValueError("Metadata JSON root must be an object.")
+        name = parsed["name"]
+        rel_path = parsed["rel_path"]
+        if not isinstance(name, str) or not isinstance(rel_path, str):
+            raise ValueError("Metadata 'name' and 'rel_path' must be strings.")
     except Exception as exc:
         raise FormatError("Malformed decrypted file metadata JSON.") from exc
 
     safe_name = validate_safe_filename(name)
-    validate_safe_relative_path(rel_path, vault_root)
-    return FileMetadata(name=safe_name, rel_path=rel_path)
+    normalized_rel_path = normalize_relative_path(rel_path)
+    validate_safe_relative_path(normalized_rel_path, vault_root)
+    return FileMetadata(name=safe_name, rel_path=normalized_rel_path)
 
 
 def encrypt_file_in_place(
@@ -182,7 +188,7 @@ def encrypt_file_in_place(
     """Encrypt a single regular file in-place using crash-safe atomic temp replacement."""
     root_resolved = vault_root.resolve()
     file_resolved = file_path.resolve()
-    rel_path = file_resolved.relative_to(root_resolved).as_posix()
+    rel_path = normalize_relative_path(file_resolved.relative_to(root_resolved).as_posix())
     original_name = validate_safe_filename(file_path.name)
 
     file_salt = os.urandom(SALT_SIZE)

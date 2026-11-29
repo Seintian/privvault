@@ -20,6 +20,7 @@ from privvault.errors import AuthenticationError, FormatError
 from privvault.path_safety import (
     MANIFEST_FILENAME,
     TEMP_FILE_PREFIX,
+    fsync_dir_safe,
     replace_file_safe,
     unlink_file_safe,
 )
@@ -337,6 +338,7 @@ def write_manifest_atomic(vault_dir: Path, manifest: VaultManifest) -> Path:
             f_out.flush()
             os.fsync(f_out.fileno())
         replace_file_safe(tmp_path, target)
+        fsync_dir_safe(vault_dir)
     except BaseException:
         with contextlib.suppress(OSError):
             unlink_file_safe(tmp_path, missing_ok=True)
