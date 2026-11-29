@@ -27,4 +27,7 @@ Thumbs.db
 
 # Vault & recovery files (never accidentally commit secrets!)
 *.pvault
+*.pvf
+.privvault.meta
+.pv.tmp.*
 *recovery*.txt
