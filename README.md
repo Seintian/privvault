@@ -1,8 +1,8 @@
 # privvault
 
-`privvault` is a standalone, cross-platform (Windows, Linux, macOS) folder encryption CLI tool built with Python 3.11+, `cryptography`, and `argon2-cffi`.
+`privvault` is a standalone, cross-platform (Windows, Linux, macOS) **in-place recursive folder encryption** engine and CLI built with Python 3.11+, `cryptography`, and `argon2-cffi`.
 
-It packs an entire folder into a single authenticated `.pvault` file—hiding filenames, directory structure, and file counts—and uses **envelope encryption** with both a **password key slot** and a **failover recovery key slot**.
+It recursively encrypts files inside a target folder **in-place** using **envelope encryption** (Argon2id password slot + 256-bit failover recovery key slot), **per-file HKDF-derived subkeys**, **streaming 64 KiB AES-256-GCM chunks**, **crash-safe atomic replacement**, and a **type-state lifecycle pipeline**.
 
 ---
 
@@ -11,17 +11,12 @@ It packs an entire folder into a single authenticated `.pvault` file—hiding fi
 Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Clone / enter the repository
 cd privvault
-
-# Create virtual environment and install dependencies
-uv sync
-
-# Run via uv
+uv sync --all-extras
 uv run privvault --help
 ```
 
-To install `privvault` globally as a CLI command (so you can run `privvault` from anywhere):
+To install `privvault` globally as a CLI command:
 
 ```bash
 uv tool install .
@@ -31,49 +26,52 @@ uv tool install .
 
 ## Quick Start Examples
 
-### Windows (e.g., protecting `J:\protected`)
+### Windows
 
 ```powershell
-# 1. Encrypt J:\protected -> J:\protected.pvault and save a printable recovery sheet
-#    to a separate safe location (NOT on J:\ next to the vault!).
-privvault encrypt J:\protected -o J:\protected.pvault --recovery-out C:\Users\you\Documents\protected-recovery.txt
+# 1. Encrypt a folder recursively in-place (obfuscates filenames to <32-hex>.pvf by default)
+#    and save the failover recovery sheet to a separate offline/safe location:
+privvault encrypt C:\path\to\secrets --recovery-out C:\Users\you\Documents\secrets-recovery.txt
 
-#    (Optional) Delete the unencrypted source folder automatically AFTER verification:
-privvault encrypt J:\protected -o J:\protected.pvault --recovery-out C:\Users\you\Documents\protected-recovery.txt --delete-source
+# 2. Check vault status without entering a password
+privvault status C:\path\to\secrets
 
-# 2. Verify vault integrity without writing any plaintext to disk
-privvault verify J:\protected.pvault
+# 3. Verify manifest HMAC and every .pvf file's AEAD tags without modifying disk
+privvault verify C:\path\to\secrets
 
-# 3. Decrypt back to a folder
-privvault decrypt J:\protected.pvault -o J:\protected
+# 4. Decrypt all .pvf files back to original filenames and contents in-place
+privvault decrypt C:\path\to\secrets
 
-# 4. Change the vault password (fast: rewraps key slot without re-encrypting data)
-privvault passwd J:\protected.pvault
+# 5. Re-lock an unlocked vault in-place (reuses existing manifest & recovery key)
+privvault encrypt C:\path\to\secrets
 
-# 5. Failover recovery if you forget your password (decrypt or reset password)
-privvault recover J:\protected.pvault
+# 6. Rotate password in-place without re-encrypting any files
+privvault passwd C:\path\to\secrets
+
+# 7. Failover recovery if you forget your password (decrypt or reset password)
+privvault recover C:\path\to\secrets
 ```
 
-### Linux / macOS (e.g., protecting `/mnt/usb/protected`)
+### Linux / macOS
 
 ```bash
-# 1. Encrypt /mnt/usb/protected -> /mnt/usb/protected.pvault
-privvault encrypt /mnt/usb/protected -o /mnt/usb/protected.pvault --recovery-out ~/protected-recovery.txt
+# Encrypt in-place (optionally preserve filenames with --keep-names -> <file>.pvf)
+privvault encrypt /path/to/secrets --recovery-out ~/secrets-recovery.txt
 
-#    (Optional) Delete the unencrypted source folder AFTER verification passes:
-privvault encrypt /mnt/usb/protected -o /mnt/usb/protected.pvault --recovery-out ~/protected-recovery.txt --delete-source
+# Inspect status (passwordless)
+privvault status /path/to/secrets
 
-# 2. Verify integrity without extracting plaintext
-privvault verify /mnt/usb/protected.pvault
+# Verify integrity without modifying files
+privvault verify /path/to/secrets
 
-# 3. Decrypt using your password
-privvault decrypt /mnt/usb/protected.pvault -o /mnt/usb/protected
+# Decrypt in-place (add --remove-meta to remove .privvault.meta)
+privvault decrypt /path/to/secrets
 
-# 4. Decrypt directly with the failover recovery key
-privvault decrypt /mnt/usb/protected.pvault -o /mnt/usb/protected --use-recovery
+# Decrypt directly with failover recovery key
+privvault decrypt /path/to/secrets --use-recovery
 
-# 5. Interactive failover recovery (choose decrypt or reset-password)
-privvault recover /mnt/usb/protected.pvault
+# Interactive failover recovery
+privvault recover /path/to/secrets
 ```
 
 ---
@@ -82,56 +80,54 @@ privvault recover /mnt/usb/protected.pvault
 
 | Command | Description |
 | --- | --- |
-| `privvault encrypt <folder> [-o <output.pvault>] [--delete-source] [--recovery-out <file>]` | Prompts for password (with confirmation), generates a 256-bit failover recovery key, streams the folder into an encrypted `.pvault` file, verifies all authentication tags, and optionally deletes the source folder only after verification succeeds. |
-| `privvault decrypt <vault.pvault> [-o <output_dir>] [--use-recovery] [--force]` | Authenticates the header and all payload chunks, then safely extracts files to `<output_dir>`. |
-| `privvault recover <vault.pvault> [--action decrypt\|reset-password] [-o <output_dir>]` | Interactive failover recovery using the recovery key: either decrypt the vault or set a new password (`reset-password`). |
-| `privvault passwd <vault.pvault> [--use-recovery]` | Changes the vault password by rewrapping the DEK in Key Slot 1 without re-encrypting the payload. |
-| `privvault verify <vault.pvault> [--use-recovery]` | Verifies the header MAC and every chunk's AES-256-GCM authentication tag in memory without writing any plaintext to disk. |
+| `privvault encrypt <folder> [--keep-names] [--recovery-out <file>] [--sequential] [--workers N]` | Initializes `.privvault.meta` (for new folders) or authenticates an `unlocked` vault, then recursively encrypts plaintext files in-place with crash-safe atomic replacement. |
+| `privvault decrypt <folder> [--use-recovery] [--remove-meta] [--sequential] [--workers N]` | Verifies and decrypts all `.pvf` files in-place back to their original filenames and contents, updating `.privvault.meta` to `unlocked` (or removing it with `--remove-meta`). |
+| `privvault verify <folder> [--use-recovery] [--sequential] [--workers N]` | Authenticates `.privvault.meta` HMAC and verifies every `.pvf` file's metadata and chunk AEAD tags without modifying disk. |
+| `privvault passwd <folder> [--use-recovery]` | Rotates Key Slot 1 with a fresh Argon2id salt/KEK in-place without re-encrypting any files. |
+| `privvault recover <folder> [--action decrypt\|reset-password] [--remove-meta]` | Failover recovery using the 256-bit recovery key: decrypt in-place or reset the password. |
+| `privvault status <folder>` | Reports vault state (`uninitialized`, `locked`, `unlocked`), vault ID, naming strategy, encrypted/plaintext file counts, and manifest structural integrity without requiring a password. |
 
-For non-interactive automation, passwords and recovery keys can also be supplied via `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables (or `--password` / `--recovery-key` flags).
-
----
-
-## Cryptographic Design
-
-### 1. Envelope Encryption
-- Every vault generates a fresh cryptographically random **256-bit Data Encryption Key (DEK)** via `os.urandom(32)`.
-- **Key Slot 1 (Password)**:
-  - User password is stretched with **Argon2id** (`64 MiB` memory, `3` iterations, `4` lanes, `16-byte` random salt) to derive a 256-bit Key Encryption Key (KEK).
-  - The KEK wraps the DEK with **AES-256-GCM** (random 96-bit nonce), with Additional Authenticated Data (AAD) binding the slot type, KDF parameters, and immutable payload header hash.
-- **Key Slot 2 (Failover Recovery Key)**:
-  - A cryptographically random **256-bit Recovery Key** is generated and encoded as 14 hyphen-separated Base32 groups (`XXXX-XXXX-...-XXXX`): 13 groups (52 Base32 chars) for the 256-bit key + 1 group (4 Base32 chars) for a 20-bit SHA-256 typo-detection checksum.
-  - Derived via **HKDF-SHA256** (16-byte random salt, domain-separated `info`) into a 256-bit KEK that wraps the same DEK with **AES-256-GCM**.
-- **Full-Header Integrity (`HEADER_MAC`)**:
-  - An `HMAC-SHA256(DEK, magic || version || header_len || header_json)` authenticates the entire header, including both key slots.
-  - Changing the password (`passwd` / `recover`) only rewraps Slot 1 and recomputes `HEADER_MAC` using the existing DEK—no payload re-encryption is required.
-
-### 2. Streaming Authenticated Payload
-- The source folder is streamed into a POSIX-relative `tar` archive and encrypted on the fly in **64 KiB chunks** using **AES-256-GCM** (constant memory overhead, no unencrypted tar written to disk).
-- **Per-Chunk Nonce**: `base_nonce (12 random bytes) XOR (0x00000000 || chunk_index_be64)`.
-- **Per-Chunk AAD**: `b"privvault:v1:chunk" || SHA256(immutable_payload_header) || chunk_index_be64 || flags_u8 || plaintext_len_be32`.
-  - Prevents chunk tampering, reordering, swapping, duplication, and truncation (final chunk must carry `flags = 0x01`, and trailing bytes after the final chunk are rejected).
-- **Safe Extraction**:
-  - Decryption verifies the entire chunk stream *before* extracting any files.
-  - Every tar entry is validated to reject `..` path traversal, absolute POSIX/Windows paths, drive letters/UNC paths, special devices/FIFOs, and symlinks/hardlinks escaping the destination directory.
+For non-interactive automation, credentials can also be provided via `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables (or `--password` / `--recovery-key`).
 
 ---
 
-## Storing Your Failover Recovery Key Safely
+## Architecture & Cryptographic Design
 
-Your failover recovery key has full authority to decrypt the vault or reset its password:
+### 1. Envelope Encryption & Authenticated Manifest (`.privvault.meta`)
+- Each vault generates a fresh cryptographically random **256-bit Master DEK** held in `SecretBytes` (mutable `bytearray` explicitly zeroized on context exit).
+- **Key Slot 1 (`password`)**: Argon2id (`64 MiB` memory, `3` iterations, `4` lanes, 16-byte random salt) -> 256-bit KEK -> AES-256-GCM wraps the DEK with AAD binding slot type, `vault_id`, and KDF parameters.
+- **Key Slot 2 (`recovery`)**: 256-bit random Recovery Key formatted as 14 hyphen-separated Base32 groups (13 key groups + 1 20-bit SHA-256 checksum group) -> HKDF-SHA256 -> 256-bit KEK -> AES-256-GCM wraps the same DEK.
+- **Manifest HMAC**: `.privvault.meta` is authenticated with `HMAC-SHA256(DEK, ...)` over all fields (`version`, `vault_id`, `state`, `naming_mode`, `chunk_size`, `slots`). Rotating the password only rewraps Slot 1 and recomputes the manifest HMAC—no files are re-encrypted.
 
-1. **Never store the recovery sheet next to the `.pvault` file** (e.g., do not leave `recovery.txt` on the same USB drive as `protected.pvault`).
-2. **Preferred storage**:
-   - Store the key in a dedicated, encrypted **password manager** (e.g., KeePassXC, Bitwarden, 1Password), **and/or**
-   - Print the recovery sheet (`--recovery-out`) and store the paper copy in a locked physical safe or secure document folder, then delete the temporary `.txt` file.
-3. **Test recovery once**: After creating a vault, run `privvault verify <vault.pvault> --use-recovery` to confirm you recorded the recovery key accurately.
+### 2. Per-File Streaming AEAD Format (`.pvf`)
+- Every regular file derives a unique **256-bit per-file subkey**:
+  `HKDF-SHA256(DEK, salt=16B_file_salt, info=b"privvault-file-v2")`.
+- File metadata (`name`, `rel_path`) is encrypted in the `.pvf` header with AES-256-GCM (AAD binds the fixed binary header).
+- File contents are encrypted in **64 KiB AES-256-GCM chunks** with per-chunk nonces (`base_nonce XOR chunk_index`) and AAD binding `SHA-256(file_header)`, `chunk_index`, `final_flag`, and `plaintext_len`.
+- **Crash-Safe Atomic Replacement & Resume**:
+  - Writes to a sibling `.pv.tmp.<rand>` file, flushes + `fsync`s, atomically moves into place (`os.replace`), and only then unlinks the replaced file.
+  - Decryption verifies **all** chunk tags and EOF/no-trailing bytes before replacing any file on disk.
+  - Skips `.privvault.meta`, `.pv.tmp.*`, already-encrypted `.pvf` files during encrypt, and already-plaintext files during decrypt.
+
+### 3. Type-State Pipeline & Strategy Pattern
+- **Type-State Pipeline** (`src/privvault/state.py`):
+  - `UninitializedDir` -> `init_and_lock()` -> `LockedVault`
+  - `LockedVault` -> `authenticate()` -> `AuthenticatedLockedVault` -> `decrypt_in_place()` (`UnlockedVault` / `UninitializedDir`) | `verify_all()` (`VerifiedLockedVault`) | `rotate_password()` (`LockedVault`)
+  - `UnlockedVault` -> `authenticate()` -> `AuthenticatedUnlockedVault` -> `encrypt_in_place()` (`LockedVault`)
+  - Illegal transitions raise `InvalidStateTransitionError`.
+- **Strategies** (`src/privvault/strategies/`):
+  - `KdfStrategy`: `Argon2idStrategy`, `HkdfRecoveryStrategy`
+  - `CipherStrategy`: `Aes256GcmChunkCipher`
+  - `NamingStrategy`: `ObfuscatedNamingStrategy` (default `<32-hex>.pvf`), `SuffixNamingStrategy` (`--keep-names`)
+  - `ExecutionStrategy`: `ParallelThreadExecutor` (default; OpenSSL AES-GCM releases the GIL), `SequentialExecutor` (`--sequential`)
 
 ---
 
 ## Development & Testing
 
 ```bash
-uv sync
-uv run pytest -v
+uv sync --all-extras
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -v --cov=privvault
 ```
