@@ -1,3 +1,60 @@
-"""privvault: Cross-platform folder encryption CLI with envelope encryption."""
+"""privvault: Production-grade in-place recursive folder encryption engine and CLI."""
 
-__version__ = "0.1.0"
+from privvault.errors import (
+    AuthenticationError,
+    FormatError,
+    IntegrityError,
+    InvalidStateTransitionError,
+    PathSafetyError,
+    PrivVaultError,
+    RecoveryKeyError,
+)
+from privvault.secret import SecretBytes
+from privvault.state import (
+    AuthenticatedLockedVault,
+    AuthenticatedUnlockedVault,
+    Credential,
+    InitLockResult,
+    LockedVault,
+    LockResult,
+    OperationSummary,
+    PasswordCredential,
+    RecoveryCredential,
+    UninitializedDir,
+    UnlockedVault,
+    UnlockResult,
+    VaultStatus,
+    VerifiedLockedVault,
+    get_vault_status,
+    inspect_vault,
+)
+
+__version__ = "0.2.0"
+
+__all__ = [
+    "AuthenticatedLockedVault",
+    "AuthenticatedUnlockedVault",
+    "AuthenticationError",
+    "Credential",
+    "FormatError",
+    "InitLockResult",
+    "IntegrityError",
+    "InvalidStateTransitionError",
+    "LockResult",
+    "LockedVault",
+    "OperationSummary",
+    "PasswordCredential",
+    "PathSafetyError",
+    "PrivVaultError",
+    "RecoveryCredential",
+    "RecoveryKeyError",
+    "SecretBytes",
+    "UninitializedDir",
+    "UnlockResult",
+    "UnlockedVault",
+    "VaultStatus",
+    "VerifiedLockedVault",
+    "__version__",
+    "get_vault_status",
+    "inspect_vault",
+]
