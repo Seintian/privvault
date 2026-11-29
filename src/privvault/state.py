@@ -44,7 +44,11 @@ from privvault.manifest import (
     with_state,
     write_manifest_atomic,
 )
-from privvault.path_safety import ENCRYPTED_SUFFIX, walk_vault_regular_files
+from privvault.path_safety import (
+    ENCRYPTED_SUFFIX,
+    unlink_file_safe,
+    walk_vault_regular_files,
+)
 from privvault.recovery import generate_recovery_key
 from privvault.secret import SecretBytes
 from privvault.strategies.cipher import Aes256GcmChunkCipher, CipherStrategy
@@ -369,7 +373,7 @@ class AuthenticatedLockedVault:
         summary = _summarize(self._manifest.vault_id, results, skipped)
 
         if remove_meta:
-            manifest_path(self._root).unlink(missing_ok=True)
+            unlink_file_safe(manifest_path(self._root), missing_ok=True)
             return UnlockResult(vault=UninitializedDir(root=self._root), summary=summary)
 
         unlocked_manifest = with_state(self._manifest, "unlocked", self._dek)

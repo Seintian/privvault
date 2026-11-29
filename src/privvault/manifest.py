@@ -17,7 +17,12 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from privvault.errors import AuthenticationError, FormatError
-from privvault.path_safety import MANIFEST_FILENAME, TEMP_FILE_PREFIX
+from privvault.path_safety import (
+    MANIFEST_FILENAME,
+    TEMP_FILE_PREFIX,
+    replace_file_safe,
+    unlink_file_safe,
+)
 from privvault.recovery import parse_recovery_key
 from privvault.secret import SecretBytes
 from privvault.strategies.cipher import DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, NONCE_SIZE
@@ -331,10 +336,10 @@ def write_manifest_atomic(vault_dir: Path, manifest: VaultManifest) -> Path:
             f_out.write(data)
             f_out.flush()
             os.fsync(f_out.fileno())
-        os.replace(tmp_path, target)
+        replace_file_safe(tmp_path, target)
     except BaseException:
         with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
+            unlink_file_safe(tmp_path, missing_ok=True)
         raise
     return target
 

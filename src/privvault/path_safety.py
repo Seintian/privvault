@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -84,6 +85,30 @@ def is_temp_file(filename: str) -> bool:
 def is_manifest_file(filename: str) -> bool:
     """Return True if `filename` is the vault manifest."""
     return filename == MANIFEST_FILENAME
+
+
+def unlink_file_safe(path: Path, *, missing_ok: bool = False) -> None:
+    """Unlink `path`, clearing read-only attributes on Windows if necessary."""
+    try:
+        path.unlink(missing_ok=missing_ok)
+    except PermissionError:
+        if path.exists():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            path.unlink(missing_ok=missing_ok)
+        elif not missing_ok:
+            raise
+
+
+def replace_file_safe(src: Path, dst: Path) -> None:
+    """Atomically replace `dst` with `src`, clearing read-only target attributes if needed."""
+    try:
+        os.replace(src, dst)
+    except PermissionError:
+        if dst.exists():
+            os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
+            os.replace(src, dst)
+        else:
+            raise
 
 
 def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:

@@ -20,6 +20,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from privvault.errors import FormatError, IntegrityError
 from privvault.path_safety import (
     TEMP_FILE_PREFIX,
+    replace_file_safe,
+    unlink_file_safe,
     validate_safe_filename,
     validate_safe_relative_path,
 )
@@ -230,13 +232,13 @@ def encrypt_file_in_place(
                 os.fsync(f_out.fileno())
 
             # Atomically move encrypted file into place, then remove plaintext original.
-            os.replace(tmp_path, target_path)
+            replace_file_safe(tmp_path, target_path)
         except BaseException:
             with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+                unlink_file_safe(tmp_path, missing_ok=True)
             raise
 
-    file_path.unlink()
+    unlink_file_safe(file_path)
     return FileOpResult(
         source_path=file_path,
         target_path=target_path,
@@ -283,15 +285,15 @@ def decrypt_file_in_place(
                     os.fsync(f_out.fileno())
 
         # Only reached after every chunk's AEAD tag and EOF check succeeded!
-        os.replace(tmp_path, target_path)
+        replace_file_safe(tmp_path, target_path)
         tmp_path = None
     except BaseException:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+                unlink_file_safe(tmp_path, missing_ok=True)
         raise
 
-    enc_path.unlink()
+    unlink_file_safe(enc_path)
     return FileOpResult(
         source_path=enc_path,
         target_path=target_path,
