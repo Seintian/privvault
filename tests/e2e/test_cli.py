@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from privvault.cli import main
+from privvault.cli import _format_duration, main
 from privvault.manifest import manifest_path
 from privvault.path_safety import ENCRYPTED_SUFFIX, walk_vault_regular_files
 
@@ -46,7 +46,10 @@ def test_cli_full_inplace_lifecycle(
         )
         == 0
     )
-    capsys.readouterr()
+    enc_out = capsys.readouterr().out
+    assert "encrypted=" in enc_out
+    assert "data=" in enc_out
+    assert "elapsed=" in enc_out
     assert recovery_sheet.is_file()
     recovery_key = _extract_recovery_key(recovery_sheet.read_text(encoding="utf-8"))
 
@@ -67,6 +70,7 @@ def test_cli_full_inplace_lifecycle(
     assert main(["verify", str(root), "--password", "InitialPass!42"]) == 0
     out = capsys.readouterr().out
     assert "OK:" in out
+    assert "elapsed=" in out
 
     # 6. verify with wrong password fails
     assert main(["verify", str(root), "--password", "WrongPass"]) == 1
@@ -96,7 +100,10 @@ def test_cli_full_inplace_lifecycle(
 
     # 8. decrypt in-place
     assert main(["decrypt", str(root), "--password", "RotatedPass!99"]) == 0
-    capsys.readouterr()
+    dec_out = capsys.readouterr().out
+    assert "decrypted=" in dec_out
+    assert "data=" in dec_out
+    assert "elapsed=" in dec_out
 
     assert main(["status", str(root)]) == 0
     out = capsys.readouterr().out
@@ -345,3 +352,10 @@ def test_cli_env_vars_interactive_prompts_and_keyboard_interrupt(
     monkeypatch.setattr("getpass.getpass", _raise_kb)
     assert main(["encrypt", str(vault)]) == 130
     assert "aborted" in capsys.readouterr().err.lower()
+
+
+def test_format_duration_helper() -> None:
+    assert _format_duration(-1.0) == "0.00s"
+    assert _format_duration(0.25) == "0.25s"
+    assert _format_duration(65.5) == "1m 05.5s"
+    assert _format_duration(3661.2) == "1h 01m 01.2s"

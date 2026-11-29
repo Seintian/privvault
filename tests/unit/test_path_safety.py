@@ -14,6 +14,8 @@ from privvault.path_safety import (
     TEMP_FILE_PREFIX,
     assert_within_vault,
     cleanup_stale_temp_files,
+    fsync_dir_safe,
+    normalize_relative_path,
     replace_file_safe,
     unlink_file_safe,
     validate_safe_filename,
@@ -155,3 +157,18 @@ def test_cleanup_stale_temp_files_and_readonly_helpers(tmp_path: Path) -> None:
     os.chmod(dst, stat.S_IREAD)
     unlink_file_safe(dst)
     assert not dst.exists()
+
+
+def test_normalize_relative_path_cross_platform_and_fsync_dir_safe(tmp_path: Path) -> None:
+    assert normalize_relative_path("a\\b\\c.txt") == "a/b/c.txt"
+    assert normalize_relative_path("./nested//dir\\résumé 日本語.pdf") == (
+        "nested/dir/résumé 日本語.pdf"
+    )
+    assert normalize_relative_path("single.txt") == "single.txt"
+
+    for bad in ("", ".", "..", "a\\..\\b.txt", "/abs/path", "\\win\\abs", "D:\\secret.txt"):
+        with pytest.raises(PathSafetyError):
+            normalize_relative_path(bad)
+
+    # Should be a safe no-op on Windows and best-effort fsync on POSIX
+    fsync_dir_safe(tmp_path)
