@@ -123,6 +123,66 @@ For non-interactive automation, credentials can also be provided via `PRIVVAULT_
 
 ---
 
+## Understanding `.privvault.meta`
+
+Every initialized vault contains a single manifest file at `<vault_dir>/.privvault.meta`. It is intentionally stored as **readable UTF-8 JSON** (with LF line endings), following the same design principle as **LUKS2** disk encryption headers and **KeePassXC** (`.kdbx`) database headers.
+
+### Exact JSON Format
+
+```json
+{
+  "chunk_size": 65536,
+  "hmac_sha256": "<base64 32-byte HMAC-SHA256 over the canonical manifest body>",
+  "naming_mode": "obfuscated",
+  "slots": {
+    "password": {
+      "kdf": "argon2id",
+      "memory_cost": 65536,
+      "nonce": "<base64 12-byte AES-GCM nonce>",
+      "parallelism": 4,
+      "salt": "<base64 16-byte random salt>",
+      "time_cost": 3,
+      "wrapped_dek": "<base64 48-byte AES-256-GCM ciphertext + 16-byte tag>"
+    },
+    "recovery": {
+      "kdf": "hkdf-sha256",
+      "nonce": "<base64 12-byte AES-GCM nonce>",
+      "salt": "<base64 16-byte random salt>",
+      "wrapped_dek": "<base64 48-byte AES-256-GCM ciphertext + 16-byte tag>"
+    }
+  },
+  "state": "locked",
+  "vault_id": "<32-hex 128-bit random vault identifier>",
+  "version": 2
+}
+```
+
+### What It Contains
+
+| Field | Purpose |
+| --- | --- |
+| `version` | Manifest schema version (`2`). |
+| `vault_id` | Random 128-bit hex identifier bound into every key slot's AES-GCM AAD to prevent cross-vault slot swapping. |
+| `state` | Current lifecycle state (`"locked"` or `"unlocked"`), enabling `privvault status` without a password. |
+| `naming_mode` | Filename encryption strategy (`"obfuscated"` or `"suffix"`). |
+| `chunk_size` | Streaming AEAD plaintext chunk size in bytes (default `65536` = 64 KiB). |
+| `slots.password` | Argon2id parameters (`memory_cost`, `time_cost`, `parallelism`), random 16-byte `salt`, 12-byte `nonce`, and AES-256-GCM `wrapped_dek` (32-byte Master DEK + 16-byte GCM tag). |
+| `slots.recovery` | HKDF-SHA256 `salt`, 12-byte `nonce`, and AES-256-GCM `wrapped_dek` wrapping the same Master DEK for the 256-bit failover recovery key. |
+| `hmac_sha256` | Full-manifest `HMAC-SHA256(DEK, "privvault:v2:manifest" || canonical_json(body))` authenticating every field against tampering or parameter downgrade attacks. |
+
+### Why It Is Readable & Why It Leaks Zero Secrets
+
+- **Why readable?** Just like a LUKS2 header or KeePassXC `.kdbx` header, a decryption client must read the KDF algorithm, cost parameters, random salts, nonces, and wrapped key slots *before* it has the Master DEK—otherwise it cannot derive the KEK from your password or recovery key to unlock the vault. Keeping it in canonical JSON also enables passwordless inspection (`privvault status`) and seamless cross-platform portability between Windows, Linux, and macOS.
+- **Zero secret or content leakage:** `.privvault.meta` contains **no** password, **no** recovery key, **no** plaintext Master DEK, **no** filenames, **no** directory listing, **no** file counts, and **no** file contents. An attacker who reads `.privvault.meta` sees only public cryptographic parameters (salts, nonces, KDF settings) and two AES-256-GCM ciphertexts (`wrapped_dek`) that are computationally indistinguishable from random bytes without your password (protected by 64 MiB Argon2id) or 256-bit recovery key.
+- **Tamper detection:** Any modification to `.privvault.meta`—including flipping `state`, altering `naming_mode`/`chunk_size`, or downgrading Argon2id cost parameters—breaks the slot AES-GCM AAD tag and/or the `hmac_sha256` check, causing `privvault` to abort before touching any files.
+
+### Cross-Platform Portability (Windows <-> Linux <-> macOS)
+
+- `.privvault.meta` is always written in UTF-8 with LF (`\n`) line endings, and HMAC verification operates on whitespace-independent canonical JSON.
+- Inside every `.pvf` encrypted file header, relative paths (`rel_path`) are normalized to POSIX `/` separators and UTF-8 JSON, so a folder encrypted on Windows can be moved to Linux (or vice versa) and verified or decrypted identically—including nested subdirectories and Unicode filenames.
+
+---
+
 ## Development & Testing
 
 ```bash
