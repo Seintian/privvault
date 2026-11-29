@@ -180,3 +180,168 @@ def test_cli_keep_names_and_corrupted_status(
     assert main(["status", str(folder)]) == 2
     out = capsys.readouterr().out
     assert "INVALID" in out
+
+
+def test_cli_error_exit_codes_and_invalid_transitions(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing_dir"
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hello", encoding="utf-8")
+
+    # Missing dir & non-dir across all subcommands -> exit code 1
+    for cmd in (
+        ["status", str(missing)],
+        ["status", str(regular_file)],
+        ["encrypt", str(missing), "--password", "pw"],
+        ["decrypt", str(missing), "--password", "pw"],
+        ["verify", str(missing), "--password", "pw"],
+        ["passwd", str(missing), "--password", "pw", "--new-password", "pw2"],
+        ["recover", str(missing), "--recovery-key", "AAAA"],
+    ):
+        assert main(cmd) == 1
+        assert "Error:" in capsys.readouterr().err
+
+    # Uninitialized dir invalid transitions
+    vault = tmp_path / "uninit_vault"
+    vault.mkdir()
+    (vault / "a.txt").write_text("alpha", encoding="utf-8")
+
+    assert main(["encrypt", str(vault), "--password", ""]) == 1
+    assert "empty" in capsys.readouterr().err.lower()
+
+    for cmd in (
+        ["decrypt", str(vault), "--password", "pw"],
+        ["verify", str(vault), "--password", "pw"],
+        ["passwd", str(vault), "--password", "pw", "--new-password", "pw2"],
+        ["recover", str(vault), "--action", "decrypt", "--recovery-key", "AAAA"],
+    ):
+        assert main(cmd) == 1
+        assert "Error:" in capsys.readouterr().err
+
+    # Encrypt vault, then test wrong password, bad recovery key, and wrong-vault recovery key
+    sheet = tmp_path / "rec.txt"
+    assert (
+        main(["encrypt", str(vault), "--password", "GoodPass!1", "--recovery-out", str(sheet)]) == 0
+    )
+    capsys.readouterr()
+    rec_key = _extract_recovery_key(sheet.read_text(encoding="utf-8"))
+
+    from privvault.recovery import generate_recovery_key
+
+    other_raw, other_rec_key = generate_recovery_key()
+    with other_raw:
+        # Wrong password
+        assert main(["decrypt", str(vault), "--password", "WrongPass"]) == 1
+        capsys.readouterr()
+        assert (
+            main(["passwd", str(vault), "--password", "WrongPass", "--new-password", "New1"]) == 1
+        )
+        capsys.readouterr()
+
+        # Invalid checksum recovery key
+        assert main(["verify", str(vault), "--use-recovery", "--recovery-key", "BAD-KEY"]) == 1
+        capsys.readouterr()
+
+        # Valid checksum, wrong vault recovery key
+        assert main(["verify", str(vault), "--use-recovery", "--recovery-key", other_rec_key]) == 1
+        capsys.readouterr()
+
+    # Verify using --use-recovery with real key succeeds
+    assert main(["verify", str(vault), "--use-recovery", "--recovery-key", rec_key]) == 0
+    assert "OK:" in capsys.readouterr().out
+
+    # Decrypt to unlocked state
+    assert main(["decrypt", str(vault), "--password", "GoodPass!1"]) == 0
+    capsys.readouterr()
+
+    # Invalid transitions on unlocked vault: verify, decrypt, recover --action decrypt
+    assert main(["verify", str(vault), "--password", "GoodPass!1"]) == 1
+    capsys.readouterr()
+    assert main(["decrypt", str(vault), "--password", "GoodPass!1"]) == 1
+    capsys.readouterr()
+    assert main(["recover", str(vault), "--action", "decrypt", "--recovery-key", rec_key]) == 1
+    capsys.readouterr()
+
+    # passwd on unlocked vault succeeds
+    assert (
+        main(
+            [
+                "passwd",
+                str(vault),
+                "--password",
+                "GoodPass!1",
+                "--new-password",
+                "UnlockedNewPass!2",
+            ]
+        )
+        == 0
+    )
+    assert "state=unlocked" in capsys.readouterr().out
+
+
+def test_cli_env_vars_interactive_prompts_and_keyboard_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = tmp_path / "interactive_vault"
+    vault.mkdir()
+    (vault / "note.txt").write_text("secret note", encoding="utf-8")
+    sheet = tmp_path / "rec_sheet.txt"
+
+    # 1. Interactive getpass: mismatched passwords -> exit 1
+    pw_iter = iter(["PassA!1", "PassB!2"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt="": next(pw_iter))
+    monkeypatch.delenv("PRIVVAULT_PASSWORD", raising=False)
+    assert main(["encrypt", str(vault)]) == 1
+    assert "do not match" in capsys.readouterr().err.lower()
+
+    # 2. Interactive getpass: empty password -> exit 1
+    monkeypatch.setattr("getpass.getpass", lambda _prompt="": "")
+    assert main(["encrypt", str(vault)]) == 1
+    assert "empty" in capsys.readouterr().err.lower()
+
+    # 3. Interactive getpass: matching passwords -> succeeds
+    pw_iter2 = iter(["InteractivePass!1", "InteractivePass!1"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt="": next(pw_iter2))
+    assert main(["encrypt", str(vault), "--recovery-out", str(sheet)]) == 0
+    capsys.readouterr()
+    rec_key = _extract_recovery_key(sheet.read_text(encoding="utf-8"))
+
+    # 4. Environment variable flows (PRIVVAULT_PASSWORD & PRIVVAULT_RECOVERY_KEY)
+    monkeypatch.setenv("PRIVVAULT_PASSWORD", "InteractivePass!1")
+    assert main(["verify", str(vault)]) == 0
+    capsys.readouterr()
+    monkeypatch.delenv("PRIVVAULT_PASSWORD")
+
+    monkeypatch.setenv("PRIVVAULT_RECOVERY_KEY", rec_key)
+    assert main(["verify", str(vault), "--use-recovery"]) == 0
+    capsys.readouterr()
+
+    # 5. Interactive `recover` choices: invalid -> exit 1, "2" (reset-password), "1" (decrypt)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "9")
+    assert main(["recover", str(vault)]) == 1
+    assert "invalid choice" in capsys.readouterr().err.lower()
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+    monkeypatch.setenv("PRIVVAULT_NEW_PASSWORD", "ResetViaInteractive!3")
+    assert main(["recover", str(vault)]) == 0
+    capsys.readouterr()
+    monkeypatch.delenv("PRIVVAULT_NEW_PASSWORD")
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+    assert main(["recover", str(vault), "--remove-meta"]) == 0
+    capsys.readouterr()
+    assert not manifest_path(vault).exists()
+    assert (vault / "note.txt").read_text(encoding="utf-8") == "secret note"
+    monkeypatch.delenv("PRIVVAULT_RECOVERY_KEY")
+
+    # 6. KeyboardInterrupt -> exit code 130
+    def _raise_kb(_prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("getpass.getpass", _raise_kb)
+    assert main(["encrypt", str(vault)]) == 130
+    assert "aborted" in capsys.readouterr().err.lower()
