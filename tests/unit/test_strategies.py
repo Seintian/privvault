@@ -174,3 +174,61 @@ def test_execution_strategies_preserve_order_and_propagate_errors() -> None:
         par.map(boom, items)
     with pytest.raises(ValueError, match="max_workers"):
         ParallelThreadExecutor(max_workers=0)
+    assert par.max_workers == 4
+
+
+def test_kdf_and_cipher_edge_case_validations(fast_kdf: Argon2idStrategy) -> None:
+    from privvault.strategies.cipher import derive_chunk_nonce
+
+    # Argon2id validations
+    with pytest.raises(ValueError, match="time_cost"):
+        Argon2Params(time_cost=0)
+    with pytest.raises(ValueError, match="parallelism"):
+        Argon2Params(parallelism=0)
+    with pytest.raises(ValueError, match="empty"):
+        fast_kdf.derive_kek(b"", os.urandom(16))
+    with pytest.raises(ValueError, match="at least 8"):
+        fast_kdf.derive_kek(b"pw", b"1234")
+    with pytest.raises(FormatError, match="Malformed Argon2id"):
+        Argon2idStrategy.from_metadata({"kdf": "argon2id", "memory_cost": "bad"})
+
+    # HKDF validations
+    rec_kdf = HkdfRecoveryStrategy()
+    with pytest.raises(ValueError, match="at least 8"):
+        rec_kdf.derive_kek(os.urandom(32), b"short")
+
+    # Cipher validations
+    with pytest.raises(ValueError, match="chunk_size"):
+        Aes256GcmChunkCipher(chunk_size=0)
+    cipher = Aes256GcmChunkCipher(chunk_size=64)
+    assert cipher.name == "aes-256-gcm-chunk"
+
+    with pytest.raises(IntegrityError, match="base nonce length"):
+        derive_chunk_nonce(b"short", 0)
+    with pytest.raises(IntegrityError, match="out of 64-bit range"):
+        derive_chunk_nonce(b"\x00" * 12, -1)
+
+    key = os.urandom(32)
+    header_hash = os.urandom(32)
+    base_nonce = os.urandom(12)
+
+    # Truncated chunk header (< 5 bytes)
+    with pytest.raises(IntegrityError, match="Truncated chunk header"):
+        cipher.decrypt_stream(io.BytesIO(b"\x00\x01"), None, key, header_hash, base_nonce)
+
+    # Invalid chunk flags byte (0x02)
+    with pytest.raises(IntegrityError, match="Invalid chunk flags"):
+        cipher.decrypt_stream(
+            io.BytesIO(b"\x00\x00\x00\x01\x02"), None, key, header_hash, base_nonce
+        )
+
+    # Chunk length exceeding max_chunk_size
+    with pytest.raises(IntegrityError, match="exceeds max chunk size"):
+        cipher.decrypt_stream(
+            io.BytesIO(b"\x00\x00\x01\x00\x01"),
+            None,
+            key,
+            header_hash,
+            base_nonce,
+            max_chunk_size=64,
+        )

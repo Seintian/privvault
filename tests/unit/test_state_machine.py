@@ -130,3 +130,53 @@ def test_vault_status_reports_all_states_without_password(
     st_bad = get_vault_status(tmp_path)
     assert st_bad.manifest_valid is False
     assert st_bad.manifest_error is not None
+
+
+def test_state_machine_path_errors_and_unlocked_rotate(
+    tmp_path: Path, fast_kdf: Argon2idStrategy
+) -> None:
+    missing = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError):
+        inspect_vault(missing)
+    with pytest.raises(FileNotFoundError):
+        get_vault_status(missing)
+
+    regular_file = tmp_path / "plain.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        inspect_vault(regular_file)
+    with pytest.raises(NotADirectoryError):
+        get_vault_status(regular_file)
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "file.txt").write_text("data", encoding="utf-8")
+
+    uninit = inspect_vault(vault_dir)
+    assert isinstance(uninit, UninitializedDir)
+    init_res = uninit.init_and_lock("pw1", kdf_strategy=fast_kdf)
+
+    # Calling init_and_lock on stale UninitializedDir reference after manifest exists
+    with pytest.raises(InvalidStateTransitionError, match="already contains"):
+        uninit.init_and_lock("pw1", kdf_strategy=fast_kdf)
+
+    # Unsupported credential type
+    with pytest.raises(TypeError, match="Unsupported credential"):
+        init_res.vault.authenticate("raw-string")  # type: ignore[arg-type]
+
+    # Properties & password rotation on UnlockedVault
+    with init_res.vault.authenticate(PasswordCredential("pw1")) as auth_l:
+        assert auth_l.root == vault_dir
+        assert auth_l.manifest.state == "locked"
+        unlocked = auth_l.decrypt_in_place().vault
+        assert isinstance(unlocked, UnlockedVault)
+
+    with unlocked.authenticate(PasswordCredential("pw1")) as auth_u:
+        assert auth_u.root == vault_dir
+        assert auth_u.manifest.state == "unlocked"
+        rotated = auth_u.rotate_password("pw2", kdf_strategy=fast_kdf)
+        assert isinstance(rotated, UnlockedVault)
+
+    with rotated.authenticate(PasswordCredential("pw2")) as auth_u2:
+        lock_res = auth_u2.encrypt_in_place()
+        assert isinstance(lock_res.vault, LockedVault)

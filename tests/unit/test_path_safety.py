@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,10 @@ from privvault.errors import PathSafetyError
 from privvault.path_safety import (
     MANIFEST_FILENAME,
     TEMP_FILE_PREFIX,
+    assert_within_vault,
+    cleanup_stale_temp_files,
+    replace_file_safe,
+    unlink_file_safe,
     validate_safe_filename,
     validate_safe_relative_path,
     walk_vault_regular_files,
@@ -89,3 +94,64 @@ def test_walk_rejects_symlink_escape(tmp_path: Path) -> None:
 
     with pytest.raises(PathSafetyError, match="symlink escape"):
         list(walk_vault_regular_files(vault_dir))
+
+
+def test_path_safety_additional_edge_cases(tmp_path: Path) -> None:
+    # Nested colon / ADS syntax
+    with pytest.raises(PathSafetyError, match="colon"):
+        validate_safe_relative_path("subdir/file.txt:stream", tmp_path)
+
+    # assert_within_vault accepts inner path and rejects outer path
+    inner = tmp_path / "vault" / "inside.txt"
+    inner.parent.mkdir()
+    inner.write_text("ok", encoding="utf-8")
+    assert assert_within_vault(inner, inner.parent) == inner.resolve()
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope", encoding="utf-8")
+    with pytest.raises(PathSafetyError, match="escapes vault root"):
+        assert_within_vault(outside, inner.parent)
+
+    # walk_vault_regular_files and cleanup_stale_temp_files reject non-directory
+    with pytest.raises(NotADirectoryError):
+        list(walk_vault_regular_files(inner))
+    with pytest.raises(NotADirectoryError):
+        cleanup_stale_temp_files(inner)
+
+
+def test_cleanup_stale_temp_files_and_readonly_helpers(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    nested = vault / "a" / "b"
+    nested.mkdir(parents=True)
+
+    keep_file = nested / "keep.txt"
+    keep_file.write_text("important", encoding="utf-8")
+    manifest = vault / MANIFEST_FILENAME
+    manifest.write_text("{}", encoding="utf-8")
+
+    tmp1 = vault / f"{TEMP_FILE_PREFIX}root_leftover"
+    tmp2 = nested / f"{TEMP_FILE_PREFIX}nested_readonly"
+    tmp1.write_bytes(b"partial1")
+    tmp2.write_bytes(b"partial2")
+    os.chmod(tmp2, stat.S_IREAD)
+
+    removed = cleanup_stale_temp_files(vault)
+    assert removed == 2
+    assert not tmp1.exists()
+    assert not tmp2.exists()
+    assert keep_file.read_text(encoding="utf-8") == "important"
+    assert manifest.is_file()
+
+    # replace_file_safe & unlink_file_safe with read-only target
+    dst = vault / "target.txt"
+    dst.write_text("old", encoding="utf-8")
+    os.chmod(dst, stat.S_IREAD)
+    src = vault / "new.txt"
+    src.write_text("new", encoding="utf-8")
+    replace_file_safe(src, dst)
+    assert dst.read_text(encoding="utf-8") == "new"
+    assert not src.exists()
+
+    os.chmod(dst, stat.S_IREAD)
+    unlink_file_safe(dst)
+    assert not dst.exists()
