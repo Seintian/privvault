@@ -1,0 +1,125 @@
+"""Strict path safety validation and safe recursive directory traversal."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from privvault.errors import PathSafetyError
+
+MANIFEST_FILENAME = ".privvault.meta"
+TEMP_FILE_PREFIX = ".pv.tmp."
+ENCRYPTED_SUFFIX = ".pvf"
+
+
+def validate_safe_filename(name: str) -> str:
+    """Validate that `name` is a safe single filename with no traversal or path separators."""
+    if not name:
+        raise PathSafetyError("Filename must not be empty.")
+    if "\x00" in name:
+        raise PathSafetyError(f"Filename contains NUL byte: {name!r}")
+    if "/" in name or "\\" in name:
+        raise PathSafetyError(f"Filename must not contain path separators: {name!r}")
+    if name in (".", ".."):
+        raise PathSafetyError(f"Filename attempts directory traversal: {name!r}")
+    if name == MANIFEST_FILENAME:
+        raise PathSafetyError(f"Filename collides with reserved vault manifest: {name!r}")
+    if ":" in name:
+        raise PathSafetyError(f"Filename contains unsafe drive/stream colon syntax: {name!r}")
+    if PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute():
+        raise PathSafetyError(f"Filename must not be an absolute path: {name!r}")
+    return name
+
+
+def validate_safe_relative_path(rel_path: str, vault_root: Path) -> Path:
+    """Validate a POSIX-style relative path and ensure it resolves inside `vault_root`."""
+    if not rel_path:
+        raise PathSafetyError("Relative path must not be empty.")
+    if "\x00" in rel_path:
+        raise PathSafetyError(f"Relative path contains NUL byte: {rel_path!r}")
+    if rel_path.startswith(("/", "\\")):
+        raise PathSafetyError(f"Path must not be absolute: {rel_path!r}")
+    if PurePosixPath(rel_path).is_absolute() or PureWindowsPath(rel_path).is_absolute():
+        raise PathSafetyError(f"Path must not be absolute: {rel_path!r}")
+    if PureWindowsPath(rel_path).drive:
+        raise PathSafetyError(f"Path must not contain a drive letter: {rel_path!r}")
+
+    normalized = rel_path.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts:
+        raise PathSafetyError(f"Relative path resolves to vault root: {rel_path!r}")
+    if any(p == ".." for p in parts):
+        raise PathSafetyError(f"Path attempts directory traversal: {rel_path!r}")
+    if any(":" in p for p in parts):
+        raise PathSafetyError(f"Path contains unsafe drive/stream colon syntax: {rel_path!r}")
+
+    root_resolved = vault_root.resolve()
+    target = (root_resolved.joinpath(*parts)).resolve()
+    if not target.is_relative_to(root_resolved) or target == root_resolved:
+        raise PathSafetyError(f"Path escapes vault root: {rel_path!r}")
+    return target
+
+
+def assert_within_vault(path: Path, vault_root: Path) -> Path:
+    """Verify that `path` (and any symlink target) does not escape `vault_root`."""
+    root_resolved = vault_root.resolve()
+    try:
+        resolved = path.resolve()
+    except OSError as exc:
+        raise PathSafetyError(f"Unable to resolve path safely: {path}") from exc
+
+    if not resolved.is_relative_to(root_resolved):
+        raise PathSafetyError(
+            f"Path escapes vault root (possible symlink escape): {path} -> {resolved}"
+        )
+    return resolved
+
+
+def is_temp_file(filename: str) -> bool:
+    """Return True if `filename` is a privvault atomic temp file."""
+    return filename.startswith(TEMP_FILE_PREFIX)
+
+
+def is_manifest_file(filename: str) -> bool:
+    """Return True if `filename` is the vault manifest."""
+    return filename == MANIFEST_FILENAME
+
+
+def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:
+    """Recursively yield all regular non-reserved files inside `vault_root`.
+
+    Enforces strict symlink safety:
+    - Never follows symlinks into external directories.
+    - Raises `PathSafetyError` if any symlink inside the vault points outside `vault_root`.
+    - Skips symlinks that stay within `vault_root` (only regular files are encrypted).
+    - Skips `.privvault.meta` and `.pv.tmp.*` temporary files.
+    """
+    root_resolved = vault_root.resolve()
+    if not root_resolved.is_dir():
+        raise NotADirectoryError(f"Vault path is not a directory: {vault_root}")
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        current = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+
+        # Check directory entries for symlinks escaping the vault; never recurse into symlinks.
+        safe_dirnames: list[str] = []
+        for dname in dirnames:
+            dpath = current / dname
+            if dpath.is_symlink():
+                assert_within_vault(dpath, root_resolved)
+                continue
+            safe_dirnames.append(dname)
+        dirnames[:] = safe_dirnames
+
+        for fname in filenames:
+            if is_manifest_file(fname) or is_temp_file(fname):
+                continue
+            fpath = current / fname
+            if fpath.is_symlink():
+                assert_within_vault(fpath, root_resolved)
+                continue
+            if fpath.is_file():
+                yield fpath
