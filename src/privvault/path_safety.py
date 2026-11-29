@@ -111,6 +111,41 @@ def replace_file_safe(src: Path, dst: Path) -> None:
             raise
 
 
+def cleanup_stale_temp_files(vault_root: Path) -> int:
+    """Remove any leftover `.pv.tmp.*` temporary files from prior interrupted operations.
+
+    Does not follow symlinks and enforces symlink escape checks.
+    Returns the number of stale temp files removed.
+    """
+    root_resolved = vault_root.resolve()
+    if not root_resolved.is_dir():
+        raise NotADirectoryError(f"Vault path is not a directory: {vault_root}")
+
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        current = Path(dirpath)
+        safe_dirnames: list[str] = []
+        for dname in dirnames:
+            dpath = current / dname
+            if dpath.is_symlink():
+                assert_within_vault(dpath, root_resolved)
+                continue
+            safe_dirnames.append(dname)
+        dirnames[:] = safe_dirnames
+
+        for fname in filenames:
+            if not is_temp_file(fname):
+                continue
+            fpath = current / fname
+            if fpath.is_symlink():
+                assert_within_vault(fpath, root_resolved)
+                continue
+            if fpath.is_file():
+                unlink_file_safe(fpath, missing_ok=True)
+                removed += 1
+    return removed
+
+
 def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:
     """Recursively yield all regular non-reserved files inside `vault_root`.
 

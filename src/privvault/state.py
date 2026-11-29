@@ -46,6 +46,7 @@ from privvault.manifest import (
 )
 from privvault.path_safety import (
     ENCRYPTED_SUFFIX,
+    cleanup_stale_temp_files,
     unlink_file_safe,
     walk_vault_regular_files,
 )
@@ -222,6 +223,7 @@ class UninitializedDir:
                     recovery_kdf=recovery_kdf,
                 )
 
+            cleanup_stale_temp_files(self.root)
             write_manifest_atomic(self.root, initial_manifest)
             summary = _encrypt_remaining_files(
                 self.root,
@@ -357,6 +359,7 @@ class AuthenticatedLockedVault:
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
 
+        cleanup_stale_temp_files(self._root)
         all_files = list(walk_vault_regular_files(self._root))
         to_decrypt: list[Path] = []
         skipped = 0
@@ -517,6 +520,7 @@ class AuthenticatedUnlockedVault:
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
 
+        cleanup_stale_temp_files(self._root)
         summary = _encrypt_remaining_files(
             self._root,
             self._manifest,
