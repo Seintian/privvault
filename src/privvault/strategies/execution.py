@@ -60,9 +60,15 @@ class ParallelThreadExecutor:
         if len(items) <= 1 or self._max_workers == 1:
             return [fn(item) for item in items]
 
-        with ThreadPoolExecutor(max_workers=min(self._max_workers, len(items))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(self._max_workers, len(items)))
+        try:
             futures = [pool.submit(fn, item) for item in items]
             results: list[R] = []
             for future in futures:
                 results.append(future.result())
             return results
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)

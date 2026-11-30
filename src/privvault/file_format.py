@@ -228,8 +228,8 @@ def encrypt_file_in_place(
         tmp_path = Path(tmp_name)
         try:
             with (
-                file_path.open("rb") as f_in,
                 os.fdopen(tmp_fd, "wb") as f_out,
+                file_path.open("rb") as f_in,
             ):
                 f_out.write(fixed_header)
                 f_out.write(enc_meta)

@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from privvault.cli import EXIT_IO_ERROR, _format_duration, main
+from privvault.cli import EXIT_INTERNAL_ERROR, EXIT_IO_ERROR, _format_duration, main
 from privvault.manifest import manifest_path
-from privvault.path_safety import ENCRYPTED_SUFFIX, walk_vault_regular_files
+from privvault.path_safety import ENCRYPTED_SUFFIX, TEMP_FILE_PREFIX, walk_vault_regular_files
 
 
 def _extract_recovery_key(sheet_text: str) -> str:
@@ -453,4 +453,96 @@ def test_cli_handles_io_errors_during_encrypt_decrypt_and_generic_oserror(
     assert "Error: I/O error:" in err
     assert "Permission denied" in err
     assert "disconnected" not in err.lower()
+    assert "Traceback" not in err
+
+
+def test_cli_handles_enospc_broken_pipe_unexpected_error_and_parallel_midbatch_eio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = tmp_path / "resilience_vault"
+    vault.mkdir()
+    for idx in range(8):
+        (vault / f"file_{idx:02d}.txt").write_text(f"payload-{idx}", encoding="utf-8")
+
+    # 1. Parallel mid-batch OSError(EIO): fails cleanly, leaves no `.pv.tmp.*` files,
+    #    and vault remains resumable.
+    from privvault import file_format as ff
+
+    orig_encrypt = ff.encrypt_file_in_place
+
+    def _fail_on_file_03(
+        file_path: Path,
+        vault_root: Path,
+        dek: object,
+        cipher: object,
+        naming: object,
+    ) -> object:
+        if file_path.name == "file_03.txt":
+            raise OSError(errno.EIO, "Input/output error", str(file_path))
+        return orig_encrypt(file_path, vault_root, dek, cipher, naming)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("privvault.state.encrypt_file_in_place", _fail_on_file_03)
+    assert (
+        main(["encrypt", str(vault), "--password", "ResPass!1", "--workers", "4"]) == EXIT_IO_ERROR
+    )
+    err = capsys.readouterr().err
+    assert "Error: I/O error:" in err
+    assert "locked, disconnected, or removed" in err
+    assert "Traceback" not in err
+    # No leftover temp files from failed/in-flight workers
+    leftover_tmps = [p for p in vault.rglob("*") if p.name.startswith(TEMP_FILE_PREFIX)]
+    assert leftover_tmps == []
+    monkeypatch.undo()
+
+    # Vault is resumable in `unlocked` state and finishes cleanly once media is back
+    assert main(["encrypt", str(vault), "--password", "ResPass!1", "--workers", "4"]) == 0
+    capsys.readouterr()
+
+    # 2. OSError(ENOSPC) -> EXIT_IO_ERROR with disk-space hint
+    def _raise_enospc(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.ENOSPC, "No space left on device", str(vault))
+
+    monkeypatch.setattr("privvault.state.decrypt_file_in_place", _raise_enospc)
+    assert main(["decrypt", str(vault), "--password", "ResPass!1"]) == EXIT_IO_ERROR
+    err = capsys.readouterr().err
+    assert "no space left" in err.lower()
+    assert "Traceback" not in err
+    monkeypatch.undo()
+
+    # 3. BrokenPipeError -> EXIT_IO_ERROR without traceback
+    def _raise_broken_pipe(*_args: object, **_kwargs: object) -> object:
+        raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    monkeypatch.setattr("privvault.cli.get_vault_status", _raise_broken_pipe)
+    assert main(["status", str(vault)]) == EXIT_IO_ERROR
+    err = capsys.readouterr().err
+    assert "broken pipe" in err.lower()
+    assert "Traceback" not in err
+    monkeypatch.undo()
+
+    # 4. Unexpected internal Exception -> EXIT_INTERNAL_ERROR by default, re-raised with --debug
+    def _raise_runtime(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("privvault.cli.get_vault_status", _raise_runtime)
+    assert main(["status", str(vault)]) == EXIT_INTERNAL_ERROR
+    err = capsys.readouterr().err
+    assert "Unexpected internal error (RuntimeError): boom" in err
+    assert "--debug" in err
+    assert "Traceback" not in err
+
+    with pytest.raises(RuntimeError, match="boom"):
+        main(["--debug", "status", str(vault)])
+    monkeypatch.undo()
+
+    # 5. KeyboardInterrupt during status -> exit 130 without traceback
+    def _raise_kb(*_args: object, **_kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("privvault.cli.get_vault_status", _raise_kb)
+    assert main(["status", str(vault)]) == 130
+    err = capsys.readouterr().err
+    assert "aborted" in err.lower()
     assert "Traceback" not in err

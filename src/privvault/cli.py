@@ -366,6 +366,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--version", action="version", version=f"privvault {__version__}")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Show full Python traceback on unexpected internal errors.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # encrypt
@@ -473,6 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 EXIT_IO_ERROR = 3
+EXIT_INTERNAL_ERROR = 4
 
 _MEDIA_DISCONNECT_ERRNOS: frozenset[int] = frozenset(
     code
@@ -493,6 +499,8 @@ def _format_os_error(exc: OSError) -> str:
             "(the underlying storage or removable/locked media may have been "
             "locked, disconnected, or removed mid-operation)."
         )
+    if exc.errno == getattr(errno, "ENOSPC", None):
+        return f"I/O error: {exc} (no space left on target device; free up disk space and retry)."
     return f"I/O error: {exc}"
 
 
@@ -510,12 +518,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    except BrokenPipeError:
+        with contextlib.suppress(OSError):
+            print("Error: Broken pipe.", file=sys.stderr)
+        return EXIT_IO_ERROR
     except OSError as e:
-        print(f"Error: {_format_os_error(e)}", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            print(f"Error: {_format_os_error(e)}", file=sys.stderr)
         return EXIT_IO_ERROR
     except KeyboardInterrupt:
-        print("\nAborted.", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            print("\nAborted.", file=sys.stderr)
         return 130
+    except Exception as e:
+        if getattr(args, "debug", False):
+            raise
+        with contextlib.suppress(OSError):
+            print(
+                f"Error: Unexpected internal error ({type(e).__name__}): {e} "
+                "(re-run with --debug for traceback).",
+                file=sys.stderr,
+            )
+        return EXIT_INTERNAL_ERROR
 
 
 if __name__ == "__main__":
