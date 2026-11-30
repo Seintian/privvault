@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import re
 from pathlib import Path
 
 import pytest
 
-from privvault.cli import _format_duration, main
+from privvault.cli import EXIT_IO_ERROR, _format_duration, main
 from privvault.manifest import manifest_path
 from privvault.path_safety import ENCRYPTED_SUFFIX, walk_vault_regular_files
 
@@ -359,3 +360,97 @@ def test_format_duration_helper() -> None:
     assert _format_duration(0.25) == "0.25s"
     assert _format_duration(65.5) == "1m 05.5s"
     assert _format_duration(3661.2) == "1h 01m 01.2s"
+
+
+def test_cli_handles_media_disconnect_eio_during_manifest_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = tmp_path / "usb_vault"
+    vault.mkdir()
+    (vault / "doc.txt").write_text("sensitive", encoding="utf-8")
+
+    assert main(["encrypt", str(vault), "--password", "UsbPass!1"]) == 0
+    capsys.readouterr()
+
+    orig_read_bytes = Path.read_bytes
+
+    def _raise_eio_on_manifest(self: Path) -> bytes:
+        if self.name == ".privvault.meta":
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _raise_eio_on_manifest)
+
+    # All commands that inspect the vault or read the manifest must return EXIT_IO_ERROR
+    # with a clear removable/locked media disconnect message and no raw traceback.
+    for cmd in (
+        ["status", str(vault)],
+        ["encrypt", str(vault), "--password", "UsbPass!1"],
+        ["decrypt", str(vault), "--password", "UsbPass!1"],
+        ["verify", str(vault), "--password", "UsbPass!1"],
+    ):
+        assert main(cmd) == EXIT_IO_ERROR
+        err = capsys.readouterr().err
+        assert "Error: I/O error:" in err
+        assert "Input/output error" in err
+        assert "disconnected" in err.lower()
+        assert "Traceback" not in err
+
+
+def test_cli_handles_io_errors_during_encrypt_decrypt_and_generic_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. OSError(EIO) mid-encrypt (file I/O failure during encrypt_in_place)
+    enc_vault = tmp_path / "enc_eio_vault"
+    enc_vault.mkdir()
+    (enc_vault / "a.txt").write_text("alpha", encoding="utf-8")
+
+    def _raise_eio_encrypt(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.EIO, "Input/output error", str(enc_vault / "a.txt"))
+
+    monkeypatch.setattr("privvault.state.encrypt_file_in_place", _raise_eio_encrypt)
+    assert (
+        main(["encrypt", str(enc_vault), "--password", "Pass!1", "--sequential"]) == EXIT_IO_ERROR
+    )
+    err = capsys.readouterr().err
+    assert "Error: I/O error:" in err
+    assert "locked, disconnected, or removed" in err
+    assert "Traceback" not in err
+    monkeypatch.undo()
+
+    # 2. OSError(ENODEV) mid-decrypt
+    dec_vault = tmp_path / "dec_enodev_vault"
+    dec_vault.mkdir()
+    (dec_vault / "b.txt").write_text("beta", encoding="utf-8")
+    assert main(["encrypt", str(dec_vault), "--password", "Pass!1"]) == 0
+    capsys.readouterr()
+
+    def _raise_enodev_decrypt(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.ENODEV, "No such device", str(dec_vault))
+
+    monkeypatch.setattr("privvault.state.decrypt_file_in_place", _raise_enodev_decrypt)
+    assert (
+        main(["decrypt", str(dec_vault), "--password", "Pass!1", "--sequential"]) == EXIT_IO_ERROR
+    )
+    err = capsys.readouterr().err
+    assert "Error: I/O error:" in err
+    assert "No such device" in err
+    assert "locked, disconnected, or removed" in err
+    assert "Traceback" not in err
+    monkeypatch.undo()
+
+    # 3. Non-disconnect OSError (e.g., PermissionError / EACCES) -> EXIT_IO_ERROR without media hint
+    def _raise_eacces(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError(errno.EACCES, "Permission denied", str(dec_vault))
+
+    monkeypatch.setattr("privvault.cli.inspect_vault", _raise_eacces)
+    assert main(["decrypt", str(dec_vault), "--password", "Pass!1"]) == EXIT_IO_ERROR
+    err = capsys.readouterr().err
+    assert "Error: I/O error:" in err
+    assert "Permission denied" in err
+    assert "disconnected" not in err.lower()
+    assert "Traceback" not in err

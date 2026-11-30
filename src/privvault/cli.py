@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import getpass
 import os
 import sys
@@ -471,6 +472,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+EXIT_IO_ERROR = 3
+
+_MEDIA_DISCONNECT_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "EIO", None),
+        getattr(errno, "ENODEV", None),
+        getattr(errno, "ENXIO", None),
+        getattr(errno, "ESTALE", None),
+    )
+    if code is not None
+)
+
+
+def _format_os_error(exc: OSError) -> str:
+    if exc.errno in _MEDIA_DISCONNECT_ERRNOS:
+        return (
+            f"I/O error: {exc} "
+            "(the underlying storage or removable/locked media may have been "
+            "locked, disconnected, or removed mid-operation)."
+        )
+    return f"I/O error: {exc}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -485,6 +510,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    except OSError as e:
+        print(f"Error: {_format_os_error(e)}", file=sys.stderr)
+        return EXIT_IO_ERROR
     except KeyboardInterrupt:
         print("\nAborted.", file=sys.stderr)
         return 130
