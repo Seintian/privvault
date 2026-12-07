@@ -353,6 +353,31 @@ def write_manifest_atomic(vault_dir: Path, manifest: VaultManifest) -> Path:
     return atomic_write_bytes(manifest_path(vault_dir), manifest.to_json_bytes(), fsync_dir=True)
 
 
+def _validate_slot_structure(slot_name: str, slot: Any) -> None:
+    """Parse-don't-validate check for a key slot dictionary during `read_manifest()`."""
+    if not isinstance(slot, dict):
+        raise ValueError(f"Key slot '{slot_name}' must be a JSON object.")
+    if slot_name == "password":
+        Argon2idStrategy.from_metadata(slot)
+    elif slot_name == "recovery":
+        HkdfRecoveryStrategy.from_metadata(slot)
+    salt_raw = slot.get("salt")
+    nonce_raw = slot.get("nonce")
+    wrapped_raw = slot.get("wrapped_dek")
+    if (
+        not isinstance(salt_raw, str)
+        or not isinstance(nonce_raw, str)
+        or not isinstance(wrapped_raw, str)
+    ):
+        raise ValueError(f"Key slot '{slot_name}' is missing required string fields.")
+    if len(_b64d(salt_raw)) < 8:
+        raise ValueError(f"Key slot '{slot_name}' has invalid salt length.")
+    if len(_b64d(nonce_raw)) != NONCE_SIZE:
+        raise ValueError(f"Key slot '{slot_name}' has invalid nonce length.")
+    if len(_b64d(wrapped_raw)) < DEK_SIZE + 16:
+        raise ValueError(f"Key slot '{slot_name}' has invalid wrapped_dek length.")
+
+
 def read_manifest(vault_dir: Path) -> VaultManifest:
     """Read and structurally validate `.privvault.meta` without requiring a password."""
     path = manifest_path(vault_dir)
@@ -397,6 +422,8 @@ def read_manifest(vault_dir: Path) -> VaultManifest:
         slots = parsed["slots"]
         if not isinstance(slots, dict) or "password" not in slots or "recovery" not in slots:
             raise ValueError("Missing required key slots ('password' and 'recovery').")
+        _validate_slot_structure("password", slots["password"])
+        _validate_slot_structure("recovery", slots["recovery"])
 
         hmac_sha256 = parsed["hmac_sha256"]
         if not isinstance(hmac_sha256, str) or len(_b64d(hmac_sha256)) != 32:

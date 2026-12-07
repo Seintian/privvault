@@ -362,18 +362,16 @@ def test_parallel_executor_preserves_order_and_cancels_on_error() -> None:
         executor.map(boom, items)
 
 
-def test_farm_executor_lpt_scheduling_and_bounded_window() -> None:
-    """FarmExecutor schedules highest-cost items first, bounds in-flight tasks, preserves order."""
+def test_parallel_executor_lpt_scheduling_and_bounded_window() -> None:
+    """ParallelThreadExecutor schedules highest-cost items first and bounds in-flight tasks."""
     import threading
     import time
 
-    from privvault.strategies.execution import FarmExecutor
-
     with pytest.raises(ValueError, match="max_in_flight"):
-        FarmExecutor(max_workers=2, max_in_flight=0)
+        ParallelThreadExecutor(max_workers=2, max_in_flight=0)
 
     # Verify bounded in-flight window and exact order preservation
-    executor = FarmExecutor(max_workers=2, max_in_flight=2)
+    executor = ParallelThreadExecutor(max_workers=2, max_in_flight=2)
     lock = threading.Lock()
     active = 0
     peak_active = 0
@@ -582,3 +580,34 @@ def test_audit_regressions_argon2_ratio_large_chunk_and_no_overwrite(
         (vdir / f"{TEMP_FILE_PREFIX}evil").symlink_to(outside)
         with pytest.raises(PathSafetyError):
             list(walk_vault_regular_files(vdir, cleanup_temps=False))
+
+    # 6. Parse-don't-validate: read_manifest rejects malformed key slots upfront
+    bad_dir = tmp_path / "bad_slots"
+    bad_dir.mkdir()
+    fast = Argon2idStrategy(Argon2Params(memory_cost=1024, time_cost=1, parallelism=1))
+    with generate_dek() as dek:
+        rec_raw, _ = generate_recovery_key()
+        with rec_raw:
+            valid_manifest = create_manifest(dek, "pw", rec_raw, password_kdf=fast)
+    base = valid_manifest.to_dict()
+    for bad_slots in (
+        {"password": {}, "recovery": base["slots"]["recovery"]},
+        {"password": "not-a-dict", "recovery": base["slots"]["recovery"]},
+        {
+            "password": {**base["slots"]["password"], "nonce": "AAAA"},
+            "recovery": base["slots"]["recovery"],
+        },
+        {
+            "password": base["slots"]["password"],
+            "recovery": {**base["slots"]["recovery"], "salt": "AA=="},
+        },
+        {
+            "password": base["slots"]["password"],
+            "recovery": {**base["slots"]["recovery"], "wrapped_dek": "AAAA"},
+        },
+    ):
+        manifest_path(bad_dir).write_text(
+            json.dumps({**base, "slots": bad_slots}), encoding="utf-8"
+        )
+        with pytest.raises(FormatError):
+            read_manifest(bad_dir)
