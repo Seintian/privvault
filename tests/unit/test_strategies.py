@@ -43,7 +43,7 @@ def test_argon2id_kdf_strategy_roundtrip(fast_kdf: Argon2idStrategy) -> None:
 
     with pytest.raises(FormatError):
         Argon2idStrategy.from_metadata({"kdf": "pbkdf2"})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="memory_cost"):
         Argon2Params(memory_cost=1)
 
 
@@ -59,7 +59,7 @@ def test_hkdf_recovery_kdf_strategy() -> None:
     assert HkdfRecoveryStrategy.from_metadata(strat.metadata(salt)).name == "hkdf-sha256"
     with pytest.raises(FormatError):
         HkdfRecoveryStrategy.from_metadata({"kdf": "unknown"})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="32 bytes"):
         strat.derive_kek(b"short", salt)
 
 

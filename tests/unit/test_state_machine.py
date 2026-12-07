@@ -116,7 +116,7 @@ def test_vault_status_reports_all_states_without_password(
     assert st0.encrypted_files == 0
     assert st0.manifest_valid is True
 
-    init_res = inspect_vault(tmp_path).init_and_lock("pw", kdf_strategy=fast_kdf)  # type: ignore[union-attr]
+    init_res = inspect_vault(tmp_path).init_and_lock("pw", kdf_strategy=fast_kdf)
     st1 = get_vault_status(tmp_path)
     assert st1.state == "locked"
     assert st1.vault_id == init_res.summary.vault_id

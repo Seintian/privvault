@@ -10,7 +10,7 @@ from privvault.secret import SecretBytes
 def test_secret_bytes_context_manager_zeroizes() -> None:
     raw = b"super-secret-32-byte-key-material"
     with SecretBytes(raw) as secret:
-        assert not secret.is_zeroized
+        assert bool(secret.is_zeroized) is False
         assert len(secret) == len(raw)
         assert bool(secret) is True
         assert secret.expose() == raw

@@ -478,10 +478,11 @@ def test_cli_handles_enospc_broken_pipe_unexpected_error_and_parallel_midbatch_e
         dek: object,
         cipher: object,
         naming: object,
+        **kwargs: object,
     ) -> object:
         if file_path.name == "file_03.txt":
             raise OSError(errno.EIO, "Input/output error", str(file_path))
-        return orig_encrypt(file_path, vault_root, dek, cipher, naming)  # type: ignore[arg-type]
+        return orig_encrypt(file_path, vault_root, dek, cipher, naming, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr("privvault.state.encrypt_file_in_place", _fail_on_file_03)
     assert (

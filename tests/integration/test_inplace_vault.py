@@ -114,7 +114,7 @@ def test_password_rotation_does_not_reencrypt_files(
     fast_kdf: Argon2idStrategy,
 ) -> None:
     root, expected = sample_tree
-    init_res = inspect_vault(root).init_and_lock("pw-v1", kdf_strategy=fast_kdf)  # type: ignore[union-attr]
+    init_res = inspect_vault(root).init_and_lock("pw-v1", kdf_strategy=fast_kdf)
     hashes_before = _hash_encrypted_files(root)
 
     with init_res.vault.authenticate(PasswordCredential("pw-v1")) as auth:
@@ -136,7 +136,7 @@ def test_recovery_key_failover_decrypt_and_reset_password(
     fast_kdf: Argon2idStrategy,
 ) -> None:
     root, expected = sample_tree
-    init_res = inspect_vault(root).init_and_lock("forgotten-pw", kdf_strategy=fast_kdf)  # type: ignore[union-attr]
+    init_res = inspect_vault(root).init_and_lock("forgotten-pw", kdf_strategy=fast_kdf)
     rec_key = init_res.recovery_key
 
     # Reset password using recovery key
@@ -162,7 +162,7 @@ def test_tamper_and_truncation_abort_without_modifying_files(
     fast_kdf: Argon2idStrategy,
 ) -> None:
     root, _ = sample_tree
-    init_res = inspect_vault(root).init_and_lock("pw", kdf_strategy=fast_kdf)  # type: ignore[union-attr]
+    init_res = inspect_vault(root).init_and_lock("pw", kdf_strategy=fast_kdf)
     pvf_files = [f for f in walk_vault_regular_files(root) if f.name.endswith(ENCRYPTED_SUFFIX)]
     target = pvf_files[0]
     original_bytes = target.read_bytes()

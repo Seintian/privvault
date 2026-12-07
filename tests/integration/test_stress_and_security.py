@@ -146,10 +146,10 @@ def test_parallel_vs_sequential_identical_tree_with_60_files(
     par_exec = ParallelThreadExecutor(max_workers=8)
     seq_exec = SequentialExecutor()
 
-    par_init = inspect_vault(par_root).init_and_lock(  # type: ignore[union-attr]
+    par_init = inspect_vault(par_root).init_and_lock(
         "StressPass!1", naming_strategy=naming_cls(), kdf_strategy=fast_kdf, executor=par_exec
     )
-    seq_init = inspect_vault(seq_root).init_and_lock(  # type: ignore[union-attr]
+    seq_init = inspect_vault(seq_root).init_and_lock(
         "StressPass!1", naming_strategy=naming_cls(), kdf_strategy=fast_kdf, executor=seq_exec
     )
 
@@ -188,7 +188,7 @@ def test_crash_resume_with_leftover_temp_files_encrypt_and_decrypt(
         (root / rel).write_bytes(data)
 
     # Initial lock
-    init_res = inspect_vault(root).init_and_lock(  # type: ignore[union-attr]
+    init_res = inspect_vault(root).init_and_lock(
         "CrashPass!1",
         naming_strategy=naming_cls(),
         kdf_strategy=fast_kdf,
@@ -268,7 +268,7 @@ def test_tamper_resistance_comprehensive(
     payload = b"A" * DEFAULT_CHUNK_SIZE + b"B" * DEFAULT_CHUNK_SIZE + b"C" * 1024
     (root / "multi.bin").write_bytes(payload)
 
-    init_res = inspect_vault(root).init_and_lock(  # type: ignore[union-attr]
+    init_res = inspect_vault(root).init_and_lock(
         "TamperPass!1",
         naming_strategy=SuffixNamingStrategy(),
         kdf_strategy=fast_kdf,
@@ -377,6 +377,6 @@ def test_symlink_escape_rejected_during_vault_operations(
     with pytest.raises(PathSafetyError, match="symlink escape"):
         get_vault_status(vault)
     with pytest.raises(PathSafetyError, match="symlink escape"):
-        inspect_vault(vault).init_and_lock("pw", kdf_strategy=fast_kdf)  # type: ignore[union-attr]
+        inspect_vault(vault).init_and_lock("pw", kdf_strategy=fast_kdf)
     # External file must be completely untouched
     assert outside.read_text(encoding="utf-8") == "do not touch"
