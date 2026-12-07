@@ -242,3 +242,21 @@ def test_cli_recover_unlocked_interactive_and_stdin_and_format_bytes(
     assert main(["rotate-recovery", str(vault), "--use-recovery", "--recovery-key-stdin"]) == 0
     new_rec = _extract_recovery_key(capsys.readouterr().out)
     assert new_rec != rec_key
+
+    # Conflicting credential flags rejected cleanly with exit code 1
+    assert main(["verify", str(vault), "--password", "Reset!2", "--password-stdin"]) == 1
+    assert main(["verify", str(vault), "--recovery-key", new_rec, "--recovery-key-stdin"]) == 1
+    assert main(["verify", str(vault), "--password", "Reset!2", "--use-recovery"]) == 1
+    assert main(["recover", str(vault), "--recovery-key", new_rec, "--recovery-key-stdin"]) == 1
+
+    # --recovery-out pointing to an existing directory is rejected BEFORE encrypting
+    fresh = tmp_path / "fresh_dir"
+    fresh.mkdir()
+    (fresh / "x.txt").write_text("x", encoding="utf-8")
+    out_dir = tmp_path / "existing_dir"
+    out_dir.mkdir()
+    assert (
+        main(["encrypt", str(fresh), "--password", "Pass!1", "--recovery-out", str(out_dir)]) == 1
+    )
+    assert not manifest_path(fresh).exists()
+    assert main(["encrypt", str(fresh), "--password", "Pass!1", "--password-stdin"]) == 1

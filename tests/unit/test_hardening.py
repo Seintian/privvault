@@ -497,3 +497,88 @@ def test_atomic_write_bytes_cleans_temp_on_failure_and_verify_skips_plaintext(
         verified = auth.verify_all()
     assert verified.summary.files_processed == 1
     assert verified.summary.files_skipped == 1
+
+
+def test_audit_regressions_argon2_ratio_large_chunk_and_no_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover Argon2 memory_cost>=8*p, large-chunk cipher path, atomic no-overwrite, and rel_path."""
+    import io
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from privvault.file_format import (
+        _FILE_HEADER_STRUCT,
+        PVF_MAGIC,
+        PVF_VERSION,
+        _decrypt_and_validate_metadata,
+        _meta_aad,
+        derive_file_subkey,
+        read_file_header,
+    )
+    from privvault.path_safety import place_file_no_overwrite
+
+    # 1. Argon2 invariant: memory_cost < 8 * parallelism rejected at param construction & parse
+    with pytest.raises(ValueError, match="8 \\* parallelism"):
+        Argon2Params(memory_cost=16, time_cost=1, parallelism=4)
+    with pytest.raises(FormatError, match="Malformed Argon2id"):
+        Argon2idStrategy.from_metadata(
+            {"kdf": "argon2id", "memory_cost": 16, "time_cost": 1, "parallelism": 4}
+        )
+
+    # 2. Large chunk_size (>256 KiB) uses read_exact streaming path cleanly (empty & non-empty)
+    big_cipher = Aes256GcmChunkCipher(chunk_size=512 * 1024)
+    key = os.urandom(32)
+    hhash = os.urandom(32)
+    bnonce = os.urandom(12)
+    for sample in (b"", b"small payload under 512 KiB"):
+        enc = io.BytesIO()
+        big_cipher.encrypt_stream(io.BytesIO(sample), enc, key, hhash, bnonce)
+        dec = io.BytesIO()
+        big_cipher.decrypt_stream(io.BytesIO(enc.getvalue()), dec, key, hhash, bnonce)
+        assert dec.getvalue() == sample
+
+    # 3. place_file_no_overwrite atomic link + EXDEV/EPERM fallback
+    src = tmp_path / "src_atomic.bin"
+    dst = tmp_path / "dst_atomic.bin"
+    src.write_bytes(b"v1")
+    place_file_no_overwrite(src, dst)
+    assert dst.read_bytes() == b"v1"
+    assert not src.exists()
+
+    src2 = tmp_path / "src2_atomic.bin"
+    src2.write_bytes(b"v2")
+    with pytest.raises(FileExistsError):
+        place_file_no_overwrite(src2, dst)
+
+    # Simulate filesystem without hard-link support (e.g. FAT32)
+    dst_fat = tmp_path / "dst_fat.bin"
+    monkeypatch.setattr(os, "link", lambda _s, _d: (_ for _ in ()).throw(OSError("EPERM")))
+    place_file_no_overwrite(src2, dst_fat)
+    assert dst_fat.read_bytes() == b"v2"
+    monkeypatch.undo()
+
+    # 4. Inconsistent meta.name vs rel_path basename rejected with FormatError
+    with generate_dek() as dek:
+        salt = os.urandom(16)
+        mnonce = os.urandom(12)
+        raw_meta = json.dumps({"name": "a.txt", "rel_path": "sub/b.txt"}).encode("utf-8")
+        fixed = _FILE_HEADER_STRUCT.pack(
+            PVF_MAGIC, PVF_VERSION, salt, mnonce, bnonce, 64, len(raw_meta) + 16
+        )
+        with derive_file_subkey(dek, salt) as subkey:
+            enc_meta = AESGCM(subkey.expose()).encrypt(mnonce, raw_meta, _meta_aad(fixed))
+            hdr = read_file_header(io.BytesIO(fixed + enc_meta))
+            with pytest.raises(FormatError, match="Inconsistent"):
+                _decrypt_and_validate_metadata(hdr, subkey, tmp_path)
+
+    # 5. Escaping .pv.tmp.* symlink rejected even when cleanup_temps=False
+    if os.name != "nt":
+        vdir = tmp_path / "sym_check"
+        vdir.mkdir()
+        outside = tmp_path / "outside_secret.txt"
+        outside.write_bytes(b"ext")
+        (vdir / f"{TEMP_FILE_PREFIX}evil").symlink_to(outside)
+        with pytest.raises(PathSafetyError):
+            list(walk_vault_regular_files(vdir, cleanup_temps=False))
