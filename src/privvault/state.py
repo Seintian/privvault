@@ -20,11 +20,13 @@ Any illegal state transition raises `InvalidStateTransitionError`.
 
 from __future__ import annotations
 
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, Self
 
 from privvault.errors import FormatError, InvalidStateTransitionError
 from privvault.file_format import (
@@ -42,12 +44,13 @@ from privvault.manifest import (
     unwrap_dek_with_password,
     unwrap_dek_with_recovery_key,
     with_rotated_password,
+    with_rotated_recovery_key,
     with_state,
     write_manifest_atomic,
 )
 from privvault.path_safety import (
     ENCRYPTED_SUFFIX,
-    cleanup_stale_temp_files,
+    fsync_dir_safe,
     unlink_file_safe,
     walk_vault_regular_files,
 )
@@ -63,16 +66,17 @@ from privvault.strategies.naming import (
 )
 
 VaultStatusState = Literal["uninitialized", "locked", "unlocked"]
+ProgressCallback = Callable[[int, int, Path], None]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PasswordCredential:
     """Credential carrying a user password for Key Slot 1."""
 
     password: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RecoveryCredential:
     """Credential carrying a formatted failover recovery key for Key Slot 2."""
 
@@ -82,7 +86,7 @@ class RecoveryCredential:
 Credential = PasswordCredential | RecoveryCredential
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OperationSummary:
     """Aggregate statistics for a recursive vault operation."""
 
@@ -94,7 +98,7 @@ class OperationSummary:
     elapsed_seconds: float = 0.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VaultStatus:
     """Passwordless status report for a vault directory."""
 
@@ -108,7 +112,7 @@ class VaultStatus:
     manifest_error: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class InitLockResult:
     """Result of initializing and locking an `UninitializedDir`."""
 
@@ -117,7 +121,7 @@ class InitLockResult:
     summary: OperationSummary
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LockResult:
     """Result of re-encrypting an `UnlockedVault` into a `LockedVault`."""
 
@@ -125,12 +129,20 @@ class LockResult:
     summary: OperationSummary
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnlockResult:
     """Result of decrypting a `LockedVault` in-place."""
 
     vault: UnlockedVault | UninitializedDir
     summary: OperationSummary
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryRotationResult:
+    """Result of rotating Key Slot 2 (recovery key) in-place."""
+
+    vault: LockedVault | UnlockedVault
+    recovery_key: str
 
 
 def _unwrap_dek(manifest: VaultManifest, credential: Credential) -> SecretBytes:
@@ -157,6 +169,45 @@ def _summarize(
     )
 
 
+def _fsync_touched_dirs(results: list[FileOpResult]) -> None:
+    """Best-effort fsync of every unique parent directory modified during a batch operation."""
+    touched = {r.target_path.parent for r in results}
+    for parent in touched:
+        fsync_dir_safe(parent)
+
+
+def _safe_file_size(path: Path) -> int:
+    """Best-effort file size lookup for Longest-Processing-Time (LPT) farm scheduling."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _run_with_progress(
+    executor: ExecutionStrategy,
+    worker: Callable[[Path], FileOpResult],
+    items: list[Path],
+    on_progress: ProgressCallback | None,
+) -> list[FileOpResult]:
+    if on_progress is None:
+        return executor.map(worker, items, cost_fn=_safe_file_size)
+
+    total = len(items)
+    completed = 0
+    lock = threading.Lock()
+
+    def _wrapped(path: Path) -> FileOpResult:
+        nonlocal completed
+        res = worker(path)
+        with lock:
+            completed += 1
+            on_progress(completed, total, path)
+        return res
+
+    return executor.map(_wrapped, items, cost_fn=_safe_file_size)
+
+
 def _encrypt_remaining_files(
     root: Path,
     manifest: VaultManifest,
@@ -166,9 +217,17 @@ def _encrypt_remaining_files(
     naming: NamingStrategy,
     executor: ExecutionStrategy,
     started_at: float | None = None,
+    cleanup_temps: bool = True,
+    on_progress: ProgressCallback | None = None,
+    precollected_files: list[Path] | None = None,
 ) -> OperationSummary:
     t0 = started_at if started_at is not None else time.perf_counter()
-    all_files = list(walk_vault_regular_files(root))
+    root_resolved = root.resolve()
+    all_files = (
+        precollected_files
+        if precollected_files is not None
+        else list(walk_vault_regular_files(root, cleanup_temps=cleanup_temps))
+    )
     to_encrypt: list[Path] = []
     skipped = 0
     for fpath in all_files:
@@ -177,14 +236,17 @@ def _encrypt_remaining_files(
         else:
             to_encrypt.append(fpath)
 
-    results = executor.map(
-        lambda p: encrypt_file_in_place(p, root, dek, cipher, naming),
+    results = _run_with_progress(
+        executor,
+        lambda p: encrypt_file_in_place(p, root, dek, cipher, naming, root_resolved=root_resolved),
         to_encrypt,
+        on_progress,
     )
+    _fsync_touched_dirs(results)
     return _summarize(manifest.vault_id, results, skipped, time.perf_counter() - t0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UninitializedDir:
     """Directory without a `.privvault.meta` manifest."""
 
@@ -199,6 +261,7 @@ class UninitializedDir:
         kdf_strategy: Argon2idStrategy | None = None,
         recovery_kdf: HkdfRecoveryStrategy | None = None,
         executor: ExecutionStrategy | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> InitLockResult:
         """Initialize `.privvault.meta`, encrypt all files in-place, and transition to LockedVault.
 
@@ -216,6 +279,18 @@ class UninitializedDir:
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
 
+        # Single-pass scan & stale temp cleanup; reject pre-existing `.pvf` files before writing
+        # `.privvault.meta` so they are never silently skipped and later fail verify/decrypt.
+        all_files = list(walk_vault_regular_files(self.root, cleanup_temps=True))
+        existing_pvf = [p for p in all_files if naming.is_encrypted_name(p.name)]
+        if existing_pvf:
+            sample = existing_pvf[0].name
+            raise FormatError(
+                f"Uninitialized directory already contains {len(existing_pvf)} "
+                f"'{ENCRYPTED_SUFFIX}' file(s) (e.g. '{sample}'). "
+                "Remove or rename them before initializing a new vault."
+            )
+
         with generate_dek() as dek:
             recovery_raw, recovery_key = generate_recovery_key()
             with recovery_raw:
@@ -230,7 +305,6 @@ class UninitializedDir:
                     recovery_kdf=recovery_kdf,
                 )
 
-            cleanup_stale_temp_files(self.root)
             write_manifest_atomic(self.root, initial_manifest)
             summary = _encrypt_remaining_files(
                 self.root,
@@ -240,6 +314,9 @@ class UninitializedDir:
                 naming=naming,
                 executor=exec_strat,
                 started_at=started_at,
+                cleanup_temps=False,
+                on_progress=on_progress,
+                precollected_files=all_files,
             )
             locked_manifest = with_state(initial_manifest, "locked", dek)
             write_manifest_atomic(self.root, locked_manifest)
@@ -273,8 +350,13 @@ class UninitializedDir:
     def rotate_password(self, *args: object, **kwargs: object) -> NoReturn:
         raise InvalidStateTransitionError("Cannot rotate password on an uninitialized directory.")
 
+    def rotate_recovery_key(self, *args: object, **kwargs: object) -> NoReturn:
+        raise InvalidStateTransitionError(
+            "Cannot rotate recovery key on an uninitialized directory."
+        )
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class VerifiedLockedVault:
     """Locked vault whose manifest HMAC and all encrypted files have been verified."""
 
@@ -283,7 +365,7 @@ class VerifiedLockedVault:
     summary: OperationSummary
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LockedVault:
     """Vault whose `.privvault.meta` state is `locked`."""
 
@@ -320,18 +402,22 @@ class LockedVault:
             "Cannot rotate password on a LockedVault before calling `authenticate()`."
         )
 
+    def rotate_recovery_key(self, *args: object, **kwargs: object) -> NoReturn:
+        raise InvalidStateTransitionError(
+            "Cannot rotate recovery key on a LockedVault before calling `authenticate()`."
+        )
 
-class AuthenticatedLockedVault:
-    """Authenticated locked vault holding the unwrapped Master DEK in `SecretBytes`.
 
-    Use as a context manager (`with locked.authenticate(cred) as auth:`) so the
-    Master DEK is automatically zeroized on exit.
-    """
+class _AuthenticatedVaultBase:
+    """Shared lifecycle and zeroization management for authenticated vault handles."""
+
+    __slots__ = ("_consumed", "_dek", "_manifest", "_root")
 
     def __init__(self, root: Path, manifest: VaultManifest, _dek: SecretBytes) -> None:
         self._root = root
         self._manifest = manifest
         self._dek = _dek
+        self._consumed = False
 
     @property
     def root(self) -> Path:
@@ -341,11 +427,20 @@ class AuthenticatedLockedVault:
     def manifest(self) -> VaultManifest:
         return self._manifest
 
+    def _require_active(self, action: str) -> None:
+        if self._consumed or self._dek.is_zeroized:
+            raise InvalidStateTransitionError(
+                f"Cannot call `{action}`: authenticated vault session has already been "
+                "closed or transitioned to a new state."
+            )
+
     def close(self) -> None:
-        """Zeroize the held Master DEK."""
+        """Zeroize the held Master DEK and invalidate this session."""
+        self._consumed = True
         self._dek.zeroize()
 
-    def __enter__(self) -> AuthenticatedLockedVault:
+    def __enter__(self) -> Self:
+        self._require_active("__enter__")
         return self
 
     def __exit__(
@@ -356,20 +451,30 @@ class AuthenticatedLockedVault:
     ) -> None:
         self.close()
 
+
+class AuthenticatedLockedVault(_AuthenticatedVaultBase):
+    """Authenticated locked vault holding the unwrapped Master DEK in `SecretBytes`.
+
+    Use as a context manager (`with locked.authenticate(cred) as auth:`) so the
+    Master DEK is automatically zeroized on exit.
+    """
+
     def decrypt_in_place(
         self,
         *,
         executor: ExecutionStrategy | None = None,
         remove_meta: bool = False,
+        on_progress: ProgressCallback | None = None,
     ) -> UnlockResult:
         """Verify and decrypt all `.pvf` files in-place, updating or removing `.privvault.meta`."""
+        self._require_active("decrypt_in_place")
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
+        root_resolved = self._root.resolve()
 
-        cleanup_stale_temp_files(self._root)
-        all_files = list(walk_vault_regular_files(self._root))
+        all_files = list(walk_vault_regular_files(self._root, cleanup_temps=True))
         to_decrypt: list[Path] = []
         skipped = 0
         for fpath in all_files:
@@ -378,20 +483,29 @@ class AuthenticatedLockedVault:
             else:
                 skipped += 1
 
-        results = exec_strat.map(
-            lambda p: decrypt_file_in_place(p, self._root, self._dek, cipher, naming),
+        results = _run_with_progress(
+            exec_strat,
+            lambda p: decrypt_file_in_place(
+                p, self._root, self._dek, cipher, naming, root_resolved=root_resolved
+            ),
             to_decrypt,
+            on_progress,
         )
+        _fsync_touched_dirs(results)
         summary = _summarize(
             self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
         )
 
         if remove_meta:
             unlink_file_safe(manifest_path(self._root), missing_ok=True)
+            fsync_dir_safe(self._root)
+            self.close()
             return UnlockResult(vault=UninitializedDir(root=self._root), summary=summary)
 
         unlocked_manifest = with_state(self._manifest, "unlocked", self._dek)
         write_manifest_atomic(self._root, unlocked_manifest)
+        self._manifest = unlocked_manifest
+        self.close()
         return UnlockResult(
             vault=UnlockedVault(root=self._root, manifest=unlocked_manifest),
             summary=summary,
@@ -401,12 +515,15 @@ class AuthenticatedLockedVault:
         self,
         *,
         executor: ExecutionStrategy | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> VerifiedLockedVault:
         """Verify manifest HMAC and every `.pvf` file's AEAD tags without modifying disk."""
+        self._require_active("verify_all")
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
+        root_resolved = self._root.resolve()
 
         all_files = list(walk_vault_regular_files(self._root))
         to_verify: list[Path] = []
@@ -417,9 +534,13 @@ class AuthenticatedLockedVault:
             else:
                 skipped += 1
 
-        results = exec_strat.map(
-            lambda p: verify_encrypted_file(p, self._root, self._dek, cipher),
+        results = _run_with_progress(
+            exec_strat,
+            lambda p: verify_encrypted_file(
+                p, self._root, self._dek, cipher, root_resolved=root_resolved
+            ),
             to_verify,
+            on_progress,
         )
         summary = _summarize(
             self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
@@ -433,6 +554,7 @@ class AuthenticatedLockedVault:
         kdf_strategy: Argon2idStrategy | None = None,
     ) -> LockedVault:
         """Rewrap Key Slot 1 with `new_password` in-place without re-encrypting any files."""
+        self._require_active("rotate_password")
         updated = with_rotated_password(
             self._manifest,
             self._dek,
@@ -442,6 +564,28 @@ class AuthenticatedLockedVault:
         write_manifest_atomic(self._root, updated)
         self._manifest = updated
         return LockedVault(root=self._root, manifest=updated)
+
+    def rotate_recovery_key(
+        self,
+        *,
+        recovery_kdf: HkdfRecoveryStrategy | None = None,
+    ) -> RecoveryRotationResult:
+        """Rewrap Key Slot 2 with a fresh 256-bit recovery key without re-encrypting any files."""
+        self._require_active("rotate_recovery_key")
+        recovery_raw, recovery_key = generate_recovery_key()
+        with recovery_raw:
+            updated = with_rotated_recovery_key(
+                self._manifest,
+                self._dek,
+                recovery_raw,
+                recovery_kdf=recovery_kdf,
+            )
+        write_manifest_atomic(self._root, updated)
+        self._manifest = updated
+        return RecoveryRotationResult(
+            vault=LockedVault(root=self._root, manifest=updated),
+            recovery_key=recovery_key,
+        )
 
     def encrypt_in_place(self, *args: object, **kwargs: object) -> NoReturn:
         raise InvalidStateTransitionError(
@@ -454,7 +598,7 @@ class AuthenticatedLockedVault:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnlockedVault:
     """Vault whose `.privvault.meta` state is `unlocked` (files are plaintext on disk)."""
 
@@ -492,50 +636,28 @@ class UnlockedVault:
             "Cannot rotate password on an UnlockedVault before calling `authenticate()`."
         )
 
+    def rotate_recovery_key(self, *args: object, **kwargs: object) -> NoReturn:
+        raise InvalidStateTransitionError(
+            "Cannot rotate recovery key on an UnlockedVault before calling `authenticate()`."
+        )
 
-class AuthenticatedUnlockedVault:
+
+class AuthenticatedUnlockedVault(_AuthenticatedVaultBase):
     """Authenticated unlocked vault holding the unwrapped Master DEK in `SecretBytes`."""
-
-    def __init__(self, root: Path, manifest: VaultManifest, _dek: SecretBytes) -> None:
-        self._root = root
-        self._manifest = manifest
-        self._dek = _dek
-
-    @property
-    def root(self) -> Path:
-        return self._root
-
-    @property
-    def manifest(self) -> VaultManifest:
-        return self._manifest
-
-    def close(self) -> None:
-        """Zeroize the held Master DEK."""
-        self._dek.zeroize()
-
-    def __enter__(self) -> AuthenticatedUnlockedVault:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def encrypt_in_place(
         self,
         *,
         executor: ExecutionStrategy | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> LockResult:
         """Encrypt all plaintext files in-place (skipping already-encrypted `.pvf` files)."""
+        self._require_active("encrypt_in_place")
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
 
-        cleanup_stale_temp_files(self._root)
         summary = _encrypt_remaining_files(
             self._root,
             self._manifest,
@@ -544,10 +666,13 @@ class AuthenticatedUnlockedVault:
             naming=naming,
             executor=exec_strat,
             started_at=started_at,
+            cleanup_temps=True,
+            on_progress=on_progress,
         )
         locked_manifest = with_state(self._manifest, "locked", self._dek)
         write_manifest_atomic(self._root, locked_manifest)
         self._manifest = locked_manifest
+        self.close()
         return LockResult(
             vault=LockedVault(root=self._root, manifest=locked_manifest),
             summary=summary,
@@ -560,6 +685,7 @@ class AuthenticatedUnlockedVault:
         kdf_strategy: Argon2idStrategy | None = None,
     ) -> UnlockedVault:
         """Rewrap Key Slot 1 with `new_password` in-place."""
+        self._require_active("rotate_password")
         updated = with_rotated_password(
             self._manifest,
             self._dek,
@@ -569,6 +695,28 @@ class AuthenticatedUnlockedVault:
         write_manifest_atomic(self._root, updated)
         self._manifest = updated
         return UnlockedVault(root=self._root, manifest=updated)
+
+    def rotate_recovery_key(
+        self,
+        *,
+        recovery_kdf: HkdfRecoveryStrategy | None = None,
+    ) -> RecoveryRotationResult:
+        """Rewrap Key Slot 2 with a fresh 256-bit recovery key in-place."""
+        self._require_active("rotate_recovery_key")
+        recovery_raw, recovery_key = generate_recovery_key()
+        with recovery_raw:
+            updated = with_rotated_recovery_key(
+                self._manifest,
+                self._dek,
+                recovery_raw,
+                recovery_kdf=recovery_kdf,
+            )
+        write_manifest_atomic(self._root, updated)
+        self._manifest = updated
+        return RecoveryRotationResult(
+            vault=UnlockedVault(root=self._root, manifest=updated),
+            recovery_key=recovery_key,
+        )
 
     def decrypt_in_place(self, *args: object, **kwargs: object) -> NoReturn:
         raise InvalidStateTransitionError(
