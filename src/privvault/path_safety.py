@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -57,27 +59,37 @@ def normalize_relative_path(rel_path: str) -> str:
     return "/".join(parts)
 
 
-def validate_safe_relative_path(rel_path: str, vault_root: Path) -> Path:
+def validate_safe_relative_path(
+    rel_path: str,
+    vault_root: Path,
+    *,
+    root_resolved: Path | None = None,
+) -> Path:
     """Validate a Windows or POSIX relative path and ensure it resolves inside `vault_root`."""
     normalized = normalize_relative_path(rel_path)
     parts = normalized.split("/")
 
-    root_resolved = vault_root.resolve()
-    target = (root_resolved.joinpath(*parts)).resolve()
-    if not target.is_relative_to(root_resolved) or target == root_resolved:
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    target = (resolved_root.joinpath(*parts)).resolve()
+    if not target.is_relative_to(resolved_root) or target == resolved_root:
         raise PathSafetyError(f"Path escapes vault root: {rel_path!r}")
     return target
 
 
-def assert_within_vault(path: Path, vault_root: Path) -> Path:
+def assert_within_vault(
+    path: Path,
+    vault_root: Path,
+    *,
+    root_resolved: Path | None = None,
+) -> Path:
     """Verify that `path` (and any symlink target) does not escape `vault_root`."""
-    root_resolved = vault_root.resolve()
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
     try:
         resolved = path.resolve()
     except OSError as exc:
         raise PathSafetyError(f"Unable to resolve path safely: {path}") from exc
 
-    if not resolved.is_relative_to(root_resolved):
+    if not resolved.is_relative_to(resolved_root):
         raise PathSafetyError(
             f"Path escapes vault root (possible symlink escape): {path} -> {resolved}"
         )
@@ -134,6 +146,31 @@ def fsync_dir_safe(dir_path: Path) -> None:
         os.close(dir_fd)
 
 
+def atomic_write_bytes(target_path: Path, data: bytes, *, fsync_dir: bool = True) -> Path:
+    """Atomically write `data` to `target_path` with `0o600` temp permissions + fsync + replace."""
+    parent = target_path.parent
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=TEMP_FILE_PREFIX, dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            f_out = os.fdopen(tmp_fd, "wb")
+        except BaseException:
+            os.close(tmp_fd)
+            raise
+        with f_out:
+            f_out.write(data)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+        replace_file_safe(tmp_path, target_path)
+        if fsync_dir:
+            fsync_dir_safe(parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            unlink_file_safe(tmp_path, missing_ok=True)
+        raise
+    return target_path
+
+
 def cleanup_stale_temp_files(vault_root: Path) -> int:
     """Remove any leftover `.pv.tmp.*` temporary files from prior interrupted operations.
 
@@ -169,7 +206,11 @@ def cleanup_stale_temp_files(vault_root: Path) -> int:
     return removed
 
 
-def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:
+def walk_vault_regular_files(
+    vault_root: Path,
+    *,
+    cleanup_temps: bool = False,
+) -> Iterator[Path]:
     """Recursively yield all regular non-reserved files inside `vault_root`.
 
     Enforces strict symlink safety:
@@ -177,6 +218,7 @@ def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:
     - Raises `PathSafetyError` if any symlink inside the vault points outside `vault_root`.
     - Skips symlinks that stay within `vault_root` (only regular files are encrypted).
     - Skips `.privvault.meta` and `.pv.tmp.*` temporary files.
+    - When `cleanup_temps=True`, removes regular `.pv.tmp.*` files in the same single pass.
     """
     root_resolved = vault_root.resolve()
     if not root_resolved.is_dir():
@@ -192,17 +234,25 @@ def walk_vault_regular_files(vault_root: Path) -> Iterator[Path]:
         for dname in dirnames:
             dpath = current / dname
             if dpath.is_symlink():
-                assert_within_vault(dpath, root_resolved)
+                assert_within_vault(dpath, root_resolved, root_resolved=root_resolved)
                 continue
             safe_dirnames.append(dname)
         dirnames[:] = safe_dirnames
 
         for fname in filenames:
-            if is_manifest_file(fname) or is_temp_file(fname):
+            if is_manifest_file(fname):
                 continue
             fpath = current / fname
+            if is_temp_file(fname):
+                if cleanup_temps:
+                    if fpath.is_symlink():
+                        assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
+                        continue
+                    if fpath.is_file():
+                        unlink_file_safe(fpath, missing_ok=True)
+                continue
             if fpath.is_symlink():
-                assert_within_vault(fpath, root_resolved)
+                assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
                 continue
             if fpath.is_file():
                 yield fpath
