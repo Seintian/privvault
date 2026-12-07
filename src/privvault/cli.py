@@ -6,18 +6,21 @@ import argparse
 import contextlib
 import errno
 import getpass
+import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from privvault import __version__
-from privvault.errors import InvalidStateTransitionError, PrivVaultError
+from privvault.errors import InvalidStateTransitionError, PathSafetyError, PrivVaultError
+from privvault.path_safety import atomic_write_bytes
 from privvault.recovery import format_recovery_sheet
 from privvault.state import (
     Credential,
     LockedVault,
     PasswordCredential,
+    ProgressCallback,
     RecoveryCredential,
     UninitializedDir,
     UnlockedVault,
@@ -36,9 +39,18 @@ from privvault.strategies.naming import (
 )
 
 
+def _read_secret_from_stdin(label: str) -> str:
+    line = sys.stdin.readline()
+    secret = line.rstrip("\r\n")
+    if not secret:
+        raise ValueError(f"Empty {label} read from stdin.")
+    return secret
+
+
 def _prompt_new_password(
     *,
     provided: str | None = None,
+    from_stdin: bool = False,
     env_var: str = "PRIVVAULT_PASSWORD",
     label: str = "vault password",
 ) -> str:
@@ -46,6 +58,9 @@ def _prompt_new_password(
         if not provided:
             raise ValueError("Password must not be empty.")
         return provided
+
+    if from_stdin:
+        return _read_secret_from_stdin(label)
 
     env_val = os.environ.get(env_var)
     if env_val:
@@ -63,11 +78,14 @@ def _prompt_new_password(
 def _prompt_password(
     *,
     provided: str | None = None,
+    from_stdin: bool = False,
     env_var: str = "PRIVVAULT_PASSWORD",
     prompt: str = "Enter vault password: ",
 ) -> str:
     if provided is not None:
         return provided
+    if from_stdin:
+        return _read_secret_from_stdin("vault password")
     env_val = os.environ.get(env_var)
     if env_val:
         return env_val
@@ -77,10 +95,13 @@ def _prompt_password(
 def _prompt_recovery_key(
     *,
     provided: str | None = None,
+    from_stdin: bool = False,
     env_var: str = "PRIVVAULT_RECOVERY_KEY",
 ) -> str:
     if provided is not None:
         return provided
+    if from_stdin:
+        return _read_secret_from_stdin("recovery key").strip()
     env_val = os.environ.get(env_var)
     if env_val:
         return env_val
@@ -90,11 +111,93 @@ def _prompt_recovery_key(
 def _resolve_credential(
     args: argparse.Namespace,
     *,
-    password_prompt: str = "Enter vault password: ",
+    prompt_text: str = "Enter vault password: ",
 ) -> Credential:
-    if getattr(args, "use_recovery", False) or getattr(args, "recovery_key", None) is not None:
-        return RecoveryCredential(_prompt_recovery_key(provided=args.recovery_key))
-    return PasswordCredential(_prompt_password(provided=args.password, prompt=password_prompt))
+    use_recovery = (
+        getattr(args, "use_recovery", False)
+        or getattr(args, "recovery_key", None) is not None
+        or getattr(args, "recovery_key_stdin", False)
+    )
+    if use_recovery:
+        return RecoveryCredential(
+            _prompt_recovery_key(
+                provided=getattr(args, "recovery_key", None),
+                from_stdin=getattr(args, "recovery_key_stdin", False),
+            )
+        )
+    return PasswordCredential(
+        _prompt_password(
+            provided=getattr(args, "password", None),
+            from_stdin=getattr(args, "password_stdin", False),
+            prompt=prompt_text,
+        )
+    )
+
+
+def _validate_recovery_out_path(rec_path: Path, vault_folder: Path) -> Path:
+    resolved_vault = vault_folder.resolve()
+    resolved_rec = rec_path.resolve()
+    if resolved_rec.is_relative_to(resolved_vault):
+        raise PathSafetyError(
+            f"Refusing to write recovery sheet inside the vault folder: {rec_path}. "
+            "Store it in a separate, offline/safe location."
+        )
+    return rec_path
+
+
+def _write_recovery_sheet(
+    rec_path: Path,
+    vault_folder: Path,
+    vault_id: str,
+    recovery_key: str,
+    *,
+    quiet: bool = False,
+) -> None:
+    _validate_recovery_out_path(rec_path, vault_folder)
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet = format_recovery_sheet(vault_folder, vault_id, recovery_key)
+    atomic_write_bytes(rec_path, sheet.encode("utf-8"), fsync_dir=True)
+    if not quiet:
+        print(f"Recovery sheet saved to: {rec_path}")
+
+
+def _print_recovery_key_banner(recovery_key: str, *, quiet: bool = False) -> None:
+    if quiet:
+        print(recovery_key)
+        return
+    print("")
+    print("========================================================================")
+    print("  FAILOVER RECOVERY KEY (SAVE THIS IN A SAFE, OFFLINE LOCATION!)")
+    print("========================================================================")
+    print(f"  {recovery_key}")
+    print("========================================================================")
+    print("  This key can unlock your vault or reset your password if you forget")
+    print("  your password. It is NOT shown again unless saved with --recovery-out.")
+    print("")
+
+
+def _build_progress_callback(
+    verb: str, *, quiet: bool = False
+) -> tuple[ProgressCallback | None, Callable[[], None]]:
+    if quiet or not sys.stderr.isatty():
+        return None, lambda: None
+
+    used = False
+
+    def _on_progress(completed: int, total: int, _path: Path) -> None:
+        nonlocal used
+        used = True
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"\r{verb}: {completed}/{total} files...")
+            sys.stderr.flush()
+
+    def _finish() -> None:
+        if used:
+            with contextlib.suppress(OSError):
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+
+    return _on_progress, _finish
 
 
 def _build_executor(args: argparse.Namespace) -> ExecutionStrategy:
@@ -128,69 +231,96 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
     state = inspect_vault(folder)
     executor = _build_executor(args)
+    quiet = getattr(args, "quiet", False)
 
     if isinstance(state, LockedVault):
         state.encrypt_in_place()
 
     if isinstance(state, UninitializedDir):
-        password = _prompt_new_password(provided=args.password, label="vault password")
+        if args.recovery_out:
+            _validate_recovery_out_path(Path(args.recovery_out), folder)
+        password = _prompt_new_password(
+            provided=args.password,
+            from_stdin=getattr(args, "password_stdin", False),
+            label="vault password",
+        )
         naming: NamingStrategy = (
             SuffixNamingStrategy() if args.keep_names else ObfuscatedNamingStrategy()
         )
-        print(f"Encrypting '{folder}' in-place (naming={naming.mode}, executor={executor.name})...")
-        result = state.init_and_lock(
-            password,
-            naming_strategy=naming,
-            executor=executor,
-        )
+        if not quiet:
+            print(
+                f"Encrypting '{folder}' in-place "
+                f"(naming={naming.mode}, executor={executor.name})..."
+            )
+        on_progress, finish_progress = _build_progress_callback("Encrypting", quiet=quiet)
+        try:
+            result = state.init_and_lock(
+                password,
+                naming_strategy=naming,
+                executor=executor,
+                on_progress=on_progress,
+            )
+        finally:
+            finish_progress()
 
-        print("")
-        print("========================================================================")
-        print("  FAILOVER RECOVERY KEY (SAVE THIS IN A SAFE, OFFLINE LOCATION!)")
-        print("========================================================================")
-        print(f"  {result.recovery_key}")
-        print("========================================================================")
-        print("  This key can unlock your vault or reset your password if you forget")
-        print("  your password. It is NOT shown again unless saved with --recovery-out.")
-        print("")
+        _print_recovery_key_banner(result.recovery_key, quiet=quiet)
 
         if args.recovery_out:
-            rec_path = Path(args.recovery_out)
-            rec_path.parent.mkdir(parents=True, exist_ok=True)
-            sheet = format_recovery_sheet(folder, result.summary.vault_id, result.recovery_key)
-            rec_path.write_text(sheet, encoding="utf-8")
-            if os.name != "nt":
-                with contextlib.suppress(OSError):
-                    os.chmod(rec_path, 0o600)
-            print(f"Recovery sheet saved to: {rec_path}")
+            _write_recovery_sheet(
+                Path(args.recovery_out),
+                folder,
+                result.summary.vault_id,
+                result.recovery_key,
+                quiet=quiet,
+            )
 
-        print(
-            f"Locked vault '{folder}' in-place "
-            f"(id={result.summary.vault_id[:12]}..., "
-            f"encrypted={result.summary.files_processed}, "
-            f"skipped={result.summary.files_skipped}, "
-            f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
-            f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
-        )
+        if not quiet:
+            print(
+                f"Locked vault '{folder}' in-place "
+                f"(id={result.summary.vault_id[:12]}..., "
+                f"encrypted={result.summary.files_processed}, "
+                f"skipped={result.summary.files_skipped}, "
+                f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+                f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
+            )
         return 0
 
-    assert isinstance(state, UnlockedVault)
+    if not isinstance(state, UnlockedVault):
+        raise InvalidStateTransitionError(f"Unexpected vault state for '{folder}'.")
+    if args.keep_names:
+        print(
+            f"Warning: --keep-names is ignored when re-locking an existing vault "
+            f"(using manifest naming={state.manifest.naming_mode}).",
+            file=sys.stderr,
+        )
+    if args.recovery_out:
+        print(
+            "Warning: --recovery-out is ignored when re-locking an existing vault "
+            "(use 'privvault rotate-recovery' to generate a new recovery key).",
+            file=sys.stderr,
+        )
     credential = _resolve_credential(args)
-    print(
-        f"Re-locking '{folder}' in-place "
-        f"(naming={state.manifest.naming_mode}, executor={executor.name})..."
-    )
-    with state.authenticate(credential) as auth:
-        lock_result = auth.encrypt_in_place(executor=executor)
+    if not quiet:
+        print(
+            f"Re-locking '{folder}' in-place "
+            f"(naming={state.manifest.naming_mode}, executor={executor.name})..."
+        )
+    on_progress, finish_progress = _build_progress_callback("Encrypting", quiet=quiet)
+    try:
+        with state.authenticate(credential) as auth:
+            lock_result = auth.encrypt_in_place(executor=executor, on_progress=on_progress)
+    finally:
+        finish_progress()
 
-    print(
-        f"Locked vault '{folder}' in-place "
-        f"(id={lock_result.summary.vault_id[:12]}..., "
-        f"encrypted={lock_result.summary.files_processed}, "
-        f"skipped={lock_result.summary.files_skipped}, "
-        f"data={_format_bytes(lock_result.summary.total_plaintext_bytes)}, "
-        f"elapsed={_format_duration(lock_result.summary.elapsed_seconds)})."
-    )
+    if not quiet:
+        print(
+            f"Locked vault '{folder}' in-place "
+            f"(id={lock_result.summary.vault_id[:12]}..., "
+            f"encrypted={lock_result.summary.files_processed}, "
+            f"skipped={lock_result.summary.files_skipped}, "
+            f"data={_format_bytes(lock_result.summary.total_plaintext_bytes)}, "
+            f"elapsed={_format_duration(lock_result.summary.elapsed_seconds)})."
+        )
     return 0
 
 
@@ -202,18 +332,29 @@ def _cmd_decrypt(args: argparse.Namespace) -> int:
 
     credential = _resolve_credential(args)
     executor = _build_executor(args)
-    print(f"Decrypting '{folder}' in-place (executor={executor.name})...")
-    with state.authenticate(credential) as auth:
-        result = auth.decrypt_in_place(executor=executor, remove_meta=args.remove_meta)
+    quiet = getattr(args, "quiet", False)
+    if not quiet:
+        print(f"Decrypting '{folder}' in-place (executor={executor.name})...")
+    on_progress, finish_progress = _build_progress_callback("Decrypting", quiet=quiet)
+    try:
+        with state.authenticate(credential) as auth:
+            result = auth.decrypt_in_place(
+                executor=executor,
+                remove_meta=args.remove_meta,
+                on_progress=on_progress,
+            )
+    finally:
+        finish_progress()
 
-    meta_note = " (manifest removed)" if args.remove_meta else " (state=unlocked)"
-    print(
-        f"Decrypted vault '{folder}' in-place{meta_note}: "
-        f"decrypted={result.summary.files_processed}, "
-        f"skipped={result.summary.files_skipped}, "
-        f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
-        f"elapsed={_format_duration(result.summary.elapsed_seconds)}."
-    )
+    if not quiet:
+        meta_note = " (manifest removed)" if args.remove_meta else " (state=unlocked)"
+        print(
+            f"Decrypted vault '{folder}' in-place{meta_note}: "
+            f"decrypted={result.summary.files_processed}, "
+            f"skipped={result.summary.files_skipped}, "
+            f"data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+            f"elapsed={_format_duration(result.summary.elapsed_seconds)}."
+        )
     return 0
 
 
@@ -225,17 +366,23 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     credential = _resolve_credential(args)
     executor = _build_executor(args)
-    with state.authenticate(credential) as auth:
-        verified = auth.verify_all(executor=executor)
+    quiet = getattr(args, "quiet", False)
+    on_progress, finish_progress = _build_progress_callback("Verifying", quiet=quiet)
+    try:
+        with state.authenticate(credential) as auth:
+            verified = auth.verify_all(executor=executor, on_progress=on_progress)
+    finally:
+        finish_progress()
 
-    print(
-        f"OK: Vault '{folder}' passed manifest HMAC and per-file AEAD verification "
-        f"(id={verified.summary.vault_id[:12]}..., "
-        f"files={verified.summary.files_processed}, "
-        f"chunks={verified.summary.total_chunks}, "
-        f"data={_format_bytes(verified.summary.total_plaintext_bytes)}, "
-        f"elapsed={_format_duration(verified.summary.elapsed_seconds)})."
-    )
+    if not quiet:
+        print(
+            f"OK: Vault '{folder}' passed manifest HMAC and per-file AEAD verification "
+            f"(id={verified.summary.vault_id[:12]}..., "
+            f"files={verified.summary.files_processed}, "
+            f"chunks={verified.summary.total_chunks}, "
+            f"data={_format_bytes(verified.summary.total_plaintext_bytes)}, "
+            f"elapsed={_format_duration(verified.summary.elapsed_seconds)})."
+        )
     return 0
 
 
@@ -245,20 +392,52 @@ def _cmd_passwd(args: argparse.Namespace) -> int:
     if isinstance(state, UninitializedDir):
         state.rotate_password()
 
-    credential = _resolve_credential(args, password_prompt="Enter current vault password: ")
-    new_password = _prompt_new_password(
-        provided=args.new_password,
-        env_var="PRIVVAULT_NEW_PASSWORD",
-        label="new vault password",
-    )
-
+    quiet = getattr(args, "quiet", False)
+    credential = _resolve_credential(args, prompt_text="Enter current vault password: ")
     with state.authenticate(credential) as auth:
+        new_password = _prompt_new_password(
+            provided=args.new_password,
+            env_var="PRIVVAULT_NEW_PASSWORD",
+            label="new vault password",
+        )
         updated = auth.rotate_password(new_password)
 
-    print(
-        f"Password updated for vault '{folder}' "
-        f"(id={updated.manifest.vault_id[:12]}..., state={updated.manifest.state})."
-    )
+    if not quiet:
+        print(
+            f"Password updated for vault '{folder}' "
+            f"(id={updated.manifest.vault_id[:12]}..., state={updated.manifest.state})."
+        )
+    return 0
+
+
+def _cmd_rotate_recovery(args: argparse.Namespace) -> int:
+    folder = Path(args.folder)
+    state = inspect_vault(folder)
+    if isinstance(state, UninitializedDir):
+        state.rotate_recovery_key()
+
+    if args.recovery_out:
+        _validate_recovery_out_path(Path(args.recovery_out), folder)
+
+    quiet = getattr(args, "quiet", False)
+    credential = _resolve_credential(args)
+    with state.authenticate(credential) as auth:
+        result = auth.rotate_recovery_key()
+
+    _print_recovery_key_banner(result.recovery_key, quiet=quiet)
+    if args.recovery_out:
+        _write_recovery_sheet(
+            Path(args.recovery_out),
+            folder,
+            result.vault.manifest.vault_id,
+            result.recovery_key,
+            quiet=quiet,
+        )
+    if not quiet:
+        print(
+            f"Recovery key rotated for vault '{folder}' "
+            f"(id={result.vault.manifest.vault_id[:12]}..., state={result.vault.manifest.state})."
+        )
     return 0
 
 
@@ -268,46 +447,80 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     if isinstance(state, UninitializedDir):
         raise InvalidStateTransitionError(f"Cannot recover an uninitialized directory: {folder}")
 
-    recovery_key = _prompt_recovery_key(provided=args.recovery_key)
+    if isinstance(state, UnlockedVault) and args.action == "decrypt":
+        state.decrypt_in_place()
+
+    quiet = getattr(args, "quiet", False)
+    recovery_key = _prompt_recovery_key(
+        provided=args.recovery_key,
+        from_stdin=getattr(args, "recovery_key_stdin", False),
+    )
     credential = RecoveryCredential(recovery_key)
     executor = _build_executor(args)
 
     with state.authenticate(credential) as auth:
+        action = args.action
         if isinstance(state, LockedVault):
-            verified = auth.verify_all(executor=executor)
-            print(
-                f"Recovery key verified for locked vault '{folder}' "
-                f"(id={verified.summary.vault_id[:12]}..., "
-                f"files={verified.summary.files_processed})."
-            )
-        else:
+            # Skip redundant full-vault verify when directly decrypting (decrypt verifies every
+            # file's header and chunk AEAD tags before replacing any file on disk).
+            if action != "decrypt":
+                on_ver, finish_ver = _build_progress_callback("Verifying", quiet=quiet)
+                try:
+                    verified = auth.verify_all(executor=executor, on_progress=on_ver)
+                finally:
+                    finish_ver()
+                if not quiet:
+                    print(
+                        f"Recovery key verified for locked vault '{folder}' "
+                        f"(id={verified.summary.vault_id[:12]}..., "
+                        f"files={verified.summary.files_processed})."
+                    )
+        elif not quiet:
             print(
                 f"Recovery key verified for unlocked vault '{folder}' "
                 f"(id={state.manifest.vault_id[:12]}...)."
             )
 
-        action = args.action
         if action is None:
-            print("Choose recovery action:")
-            print("  [1] decrypt        - Decrypt vault contents in-place")
-            print("  [2] reset-password - Set a new password without re-encrypting files")
-            choice = input("Enter choice (1/2 or decrypt/reset-password): ").strip().lower()
-            if choice in ("1", "decrypt"):
-                action = "decrypt"
-            elif choice in ("2", "reset-password", "reset"):
-                action = "reset-password"
+            if isinstance(state, UnlockedVault):
+                print("Vault is already unlocked. Choose recovery action:")
+                print("  [2] reset-password - Set a new password without re-encrypting files")
+                choice = input("Enter choice (2 or reset-password): ").strip().lower()
+                if choice in ("2", "reset-password", "reset"):
+                    action = "reset-password"
+                else:
+                    print(f"Error: invalid choice '{choice}'.", file=sys.stderr)
+                    return 1
             else:
-                print(f"Error: invalid choice '{choice}'.", file=sys.stderr)
-                return 1
+                print("Choose recovery action:")
+                print("  [1] decrypt        - Decrypt vault contents in-place")
+                print("  [2] reset-password - Set a new password without re-encrypting files")
+                choice = input("Enter choice (1/2 or decrypt/reset-password): ").strip().lower()
+                if choice in ("1", "decrypt"):
+                    action = "decrypt"
+                elif choice in ("2", "reset-password", "reset"):
+                    action = "reset-password"
+                else:
+                    print(f"Error: invalid choice '{choice}'.", file=sys.stderr)
+                    return 1
 
         if action == "decrypt":
-            result = auth.decrypt_in_place(executor=executor, remove_meta=args.remove_meta)
-            print(
-                f"Recovered and decrypted {result.summary.files_processed} file(s) "
-                f"in-place in '{folder}' "
-                f"(data={_format_bytes(result.summary.total_plaintext_bytes)}, "
-                f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
-            )
+            on_dec, finish_dec = _build_progress_callback("Decrypting", quiet=quiet)
+            try:
+                result = auth.decrypt_in_place(
+                    executor=executor,
+                    remove_meta=args.remove_meta,
+                    on_progress=on_dec,
+                )
+            finally:
+                finish_dec()
+            if not quiet:
+                print(
+                    f"Recovered and decrypted {result.summary.files_processed} file(s) "
+                    f"in-place in '{folder}' "
+                    f"(data={_format_bytes(result.summary.total_plaintext_bytes)}, "
+                    f"elapsed={_format_duration(result.summary.elapsed_seconds)})."
+                )
             return 0
 
         if action == "reset-password":
@@ -317,10 +530,11 @@ def _cmd_recover(args: argparse.Namespace) -> int:
                 label="new vault password",
             )
             updated = auth.rotate_password(new_password)
-            print(
-                f"Password reset complete for vault '{folder}' "
-                f"(id={updated.manifest.vault_id[:12]}...)."
-            )
+            if not quiet:
+                print(
+                    f"Password reset complete for vault '{folder}' "
+                    f"(id={updated.manifest.vault_id[:12]}...)."
+                )
             return 0
 
     print(f"Error: unknown recovery action '{action}'.", file=sys.stderr)
@@ -330,6 +544,20 @@ def _cmd_recover(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
     status = get_vault_status(folder)
+    if getattr(args, "json_output", False):
+        payload = {
+            "vault_dir": str(status.vault_dir),
+            "state": status.state,
+            "vault_id": status.vault_id,
+            "naming_mode": status.naming_mode,
+            "encrypted_files": status.encrypted_files,
+            "plaintext_files": status.plaintext_files,
+            "manifest_valid": status.manifest_valid,
+            "manifest_error": status.manifest_error,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if status.manifest_valid else 2
+
     print(f"Vault Directory : {status.vault_dir}")
     print(f"State           : {status.state}")
     print(f"Vault ID        : {status.vault_id or 'N/A'}")
@@ -354,6 +582,41 @@ def _add_execution_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="Number of worker threads for parallel file processing.",
+    )
+
+
+def _add_quiet_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress output and informational banners.",
+    )
+
+
+def _add_credential_args(
+    parser: argparse.ArgumentParser,
+    *,
+    pw_help: str = (
+        "Vault password (prefer --password-stdin or PRIVVAULT_PASSWORD on shared systems)."
+    ),
+    use_recovery_help: str = "Authenticate using the failover recovery key.",
+) -> None:
+    parser.add_argument("--use-recovery", action="store_true", help=use_recovery_help)
+    parser.add_argument("--password", help=pw_help)
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the vault password from the first line of stdin.",
+    )
+    parser.add_argument(
+        "--recovery-key",
+        help="Failover recovery key (prefer --recovery-key-stdin or PRIVVAULT_RECOVERY_KEY).",
+    )
+    parser.add_argument(
+        "--recovery-key-stdin",
+        action="store_true",
+        help="Read the failover recovery key from the first line of stdin.",
     )
 
 
@@ -385,16 +648,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_enc.add_argument(
         "--recovery-out",
-        help="Save a printable failover recovery sheet to this file path (new vaults only).",
+        help=(
+            "Save a printable failover recovery sheet to this external file path (new vaults only)."
+        ),
     )
-    p_enc.add_argument(
-        "--use-recovery",
-        action="store_true",
-        help="Authenticate an unlocked vault using the failover recovery key.",
+    _add_credential_args(
+        p_enc,
+        use_recovery_help="Authenticate an unlocked vault using the failover recovery key.",
     )
-    p_enc.add_argument("--password", help="Vault password (for non-interactive automation).")
-    p_enc.add_argument("--recovery-key", help="Failover recovery key (for non-interactive use).")
     _add_execution_args(p_enc)
+    _add_quiet_arg(p_enc)
     p_enc.set_defaults(func=_cmd_encrypt)
 
     # decrypt
@@ -403,18 +666,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dec.add_argument("folder", help="Path to the locked vault folder.")
     p_dec.add_argument(
-        "--use-recovery",
-        action="store_true",
-        help="Unlock the vault using the failover recovery key instead of the password.",
-    )
-    p_dec.add_argument(
         "--remove-meta",
         action="store_true",
         help="Remove `.privvault.meta` after decrypting (returns folder to uninitialized state).",
     )
-    p_dec.add_argument("--password", help="Vault password (for non-interactive automation).")
-    p_dec.add_argument("--recovery-key", help="Failover recovery key (for non-interactive use).")
+    _add_credential_args(
+        p_dec,
+        use_recovery_help=(
+            "Unlock the vault using the failover recovery key instead of the password."
+        ),
+    )
     _add_execution_args(p_dec)
+    _add_quiet_arg(p_dec)
     p_dec.set_defaults(func=_cmd_decrypt)
 
     # verify
@@ -422,14 +685,12 @@ def build_parser() -> argparse.ArgumentParser:
         "verify", help="Verify manifest HMAC and every `.pvf` file's AEAD tags without modifying."
     )
     p_ver.add_argument("folder", help="Path to the locked vault folder.")
-    p_ver.add_argument(
-        "--use-recovery",
-        action="store_true",
-        help="Verify using the failover recovery key instead of the password.",
+    _add_credential_args(
+        p_ver,
+        use_recovery_help="Verify using the failover recovery key instead of the password.",
     )
-    p_ver.add_argument("--password", help="Vault password (for non-interactive automation).")
-    p_ver.add_argument("--recovery-key", help="Failover recovery key (for non-interactive use).")
     _add_execution_args(p_ver)
+    _add_quiet_arg(p_ver)
     p_ver.set_defaults(func=_cmd_verify)
 
     # passwd
@@ -437,15 +698,31 @@ def build_parser() -> argparse.ArgumentParser:
         "passwd", help="Rotate the vault password in-place without re-encrypting any files."
     )
     p_pw.add_argument("folder", help="Path to the vault folder.")
-    p_pw.add_argument(
-        "--use-recovery",
-        action="store_true",
-        help="Authorize the password change using the failover recovery key.",
+    _add_credential_args(
+        p_pw,
+        pw_help="Current vault password (prefer --password-stdin or PRIVVAULT_PASSWORD).",
+        use_recovery_help="Authorize the password change using the failover recovery key.",
     )
-    p_pw.add_argument("--password", help="Current vault password (for non-interactive automation).")
-    p_pw.add_argument("--recovery-key", help="Failover recovery key (for non-interactive use).")
     p_pw.add_argument("--new-password", help="New vault password (for non-interactive automation).")
+    _add_quiet_arg(p_pw)
     p_pw.set_defaults(func=_cmd_passwd)
+
+    # rotate-recovery
+    p_rot = subparsers.add_parser(
+        "rotate-recovery",
+        help="Rotate the failover recovery key in-place without re-encrypting any files.",
+    )
+    p_rot.add_argument("folder", help="Path to the vault folder.")
+    p_rot.add_argument(
+        "--recovery-out",
+        help="Save the new printable failover recovery sheet to this external file path.",
+    )
+    _add_credential_args(
+        p_rot,
+        use_recovery_help="Authorize recovery key rotation using the current recovery key.",
+    )
+    _add_quiet_arg(p_rot)
+    p_rot.set_defaults(func=_cmd_rotate_recovery)
 
     # recover
     p_rec = subparsers.add_parser(
@@ -462,9 +739,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove `.privvault.meta` after decrypting.",
     )
-    p_rec.add_argument("--recovery-key", help="Failover recovery key (for non-interactive use).")
+    p_rec.add_argument(
+        "--recovery-key",
+        help="Failover recovery key (prefer --recovery-key-stdin or PRIVVAULT_RECOVERY_KEY).",
+    )
+    p_rec.add_argument(
+        "--recovery-key-stdin",
+        action="store_true",
+        help="Read the failover recovery key from the first line of stdin.",
+    )
     p_rec.add_argument("--new-password", help="New password when resetting password.")
     _add_execution_args(p_rec)
+    _add_quiet_arg(p_rec)
     p_rec.set_defaults(func=_cmd_recover)
 
     # status
@@ -472,6 +758,12 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="Inspect vault state, file counts, and manifest integrity (no password)."
     )
     p_st.add_argument("folder", help="Path to the folder to inspect.")
+    p_st.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit machine-readable JSON status output.",
+    )
     p_st.set_defaults(func=_cmd_status)
 
     return parser
