@@ -13,7 +13,6 @@ from privvault.errors import IntegrityError
 
 DEFAULT_CHUNK_SIZE = 64 * 1024  # 64 KiB
 MAX_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
-_PREALLOC_BUFFER_THRESHOLD = 256 * 1024  # 256 KiB cap for per-stream double-buffering
 NONCE_SIZE = 12  # 96-bit AES-GCM nonce
 GCM_TAG_SIZE = 16  # 128-bit AES-GCM tag
 
@@ -89,8 +88,7 @@ def build_chunk_aad(
     plaintext_len: int,
 ) -> bytes:
     """Build AAD binding header hash, chunk index, final-chunk flag, and plaintext length."""
-    # Branchless flag encoding: CHUNK_FLAG_INTERMEDIATE == 0x00, CHUNK_FLAG_FINAL == 0x01.
-    flags = int(is_final)
+    flags = CHUNK_FLAG_FINAL if is_final else CHUNK_FLAG_INTERMEDIATE
     return (
         _CHUNK_AAD_PREFIX
         + header_hash
@@ -115,26 +113,6 @@ def read_exact(stream: BinaryIO, n: int) -> bytes:
 
 
 _read_exact = read_exact
-
-
-def _read_exact_into(stream: BinaryIO, buf: bytearray) -> int:
-    """Fill `buf` from `stream` using zero-copy `readinto` when available, returning bytes read."""
-    readinto = getattr(stream, "readinto", None)
-    if readinto is None:
-        data = read_exact(stream, len(buf))
-        n = len(data)
-        buf[:n] = data
-        return n
-
-    view = memoryview(buf)
-    total = 0
-    size = len(buf)
-    while total < size:
-        n_read = readinto(view[total:])
-        if not n_read:
-            break
-        total += n_read
-    return total
 
 
 class Aes256GcmChunkCipher:
@@ -170,52 +148,8 @@ class Aes256GcmChunkCipher:
         chunk_index = 0
         total_plaintext = 0
 
-        # Double-buffered preallocated bytearrays + zero-copy memoryview slices eliminate
-        # per-chunk bytes allocations for standard chunk sizes, while large chunk sizes
-        # (>256 KiB) stream via read_exact to avoid multi-MiB allocations on tiny files.
-        if self._chunk_size <= _PREALLOC_BUFFER_THRESHOLD:
-            cur_buf = bytearray(self._chunk_size)
-            nxt_buf = bytearray(self._chunk_size)
-            cur_view = memoryview(cur_buf)
-            nxt_view = memoryview(nxt_buf)
-
-            cur_len = _read_exact_into(in_stream, cur_buf)
-            if cur_len == 0:
-                self._write_chunk(
-                    out_stream,
-                    aesgcm,
-                    aad_prefix,
-                    base_prefix,
-                    base_low,
-                    chunk_index,
-                    b"",
-                    is_final=True,
-                )
-                return CipherStats(chunk_count=1, total_plaintext_bytes=0)
-
-            while True:
-                nxt_len = _read_exact_into(in_stream, nxt_buf)
-                is_final = nxt_len == 0
-                self._write_chunk(
-                    out_stream,
-                    aesgcm,
-                    aad_prefix,
-                    base_prefix,
-                    base_low,
-                    chunk_index,
-                    cur_view[:cur_len],
-                    is_final=is_final,
-                )
-                total_plaintext += cur_len
-                chunk_index += 1
-                if is_final:
-                    break
-                cur_buf, nxt_buf = nxt_buf, cur_buf
-                cur_view, nxt_view = nxt_view, cur_view
-                cur_len = nxt_len
-
-            return CipherStats(chunk_count=chunk_index, total_plaintext_bytes=total_plaintext)
-
+        # Read one chunk ahead so we know whether the current chunk is the final chunk
+        # without emitting a redundant empty trailing chunk on exact boundaries.
         current = read_exact(in_stream, self._chunk_size)
         if not current:
             self._write_chunk(
@@ -331,11 +265,11 @@ class Aes256GcmChunkCipher:
         base_prefix: bytes,
         base_low: int,
         chunk_index: int,
-        plaintext: bytes | memoryview,
+        plaintext: bytes,
         *,
         is_final: bool,
     ) -> None:
-        flags = int(is_final)
+        flags = CHUNK_FLAG_FINAL if is_final else CHUNK_FLAG_INTERMEDIATE
         pt_len = len(plaintext)
         nonce = base_prefix + (base_low ^ chunk_index).to_bytes(8, "big")
         aad = aad_prefix + _CHUNK_AAD_TAIL_STRUCT.pack(chunk_index, flags, pt_len)

@@ -9,7 +9,6 @@ from privvault.strategies.cipher import (
 )
 from privvault.strategies.execution import (
     ExecutionStrategy,
-    FarmExecutor,
     ParallelThreadExecutor,
     SequentialExecutor,
 )
@@ -41,7 +40,6 @@ __all__ = [
     "CipherStats",
     "CipherStrategy",
     "ExecutionStrategy",
-    "FarmExecutor",
     "HkdfRecoveryStrategy",
     "KdfStrategy",
     "NamingStrategy",

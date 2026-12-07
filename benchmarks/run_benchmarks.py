@@ -45,7 +45,11 @@ from privvault.recovery import generate_recovery_key, parse_recovery_key
 from privvault.secret import SecretBytes
 from privvault.state import PasswordCredential, UninitializedDir
 from privvault.strategies.cipher import Aes256GcmChunkCipher
-from privvault.strategies.execution import ExecutionStrategy, FarmExecutor, SequentialExecutor
+from privvault.strategies.execution import (
+    ExecutionStrategy,
+    ParallelThreadExecutor,
+    SequentialExecutor,
+)
 from privvault.strategies.kdf import Argon2idStrategy, Argon2Params, HkdfRecoveryStrategy
 from privvault.strategies.naming import ObfuscatedNamingStrategy, SuffixNamingStrategy
 
@@ -360,8 +364,8 @@ def bench_file_format(quick: bool) -> list[BenchmarkResult]:
     return results
 
 
-def bench_farm_vs_sequential(quick: bool) -> list[BenchmarkResult]:
-    """Compare SequentialExecutor vs LPT FarmExecutor on a skewed-size multi-file vault."""
+def bench_parallel_vs_sequential(quick: bool) -> list[BenchmarkResult]:
+    """Compare SequentialExecutor vs ParallelThreadExecutor on a skewed-size multi-file vault."""
     fast_kdf = Argon2idStrategy(Argon2Params(memory_cost=1024, time_cost=1, parallelism=1))
     large_size = (512 * 1024) if quick else (2 * 1024 * 1024)
     small_size = 16 * 1024
@@ -372,7 +376,7 @@ def bench_farm_vs_sequential(quick: bool) -> list[BenchmarkResult]:
 
     executors: list[tuple[str, ExecutionStrategy]] = [
         ("SequentialExecutor", SequentialExecutor()),
-        ("FarmExecutor (LPT)", FarmExecutor()),
+        ("ParallelThreadExecutor", ParallelThreadExecutor()),
     ]
     for label, executor in executors:
         with tempfile.TemporaryDirectory() as td:
@@ -450,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         *bench_cipher(args.quick),
         bench_manifest(args.quick),
         *bench_file_format(args.quick),
-        *bench_farm_vs_sequential(args.quick),
+        *bench_parallel_vs_sequential(args.quick),
     ]
 
     if args.json_output:

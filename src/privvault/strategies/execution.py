@@ -51,18 +51,16 @@ class SequentialExecutor:
 
 
 class ParallelThreadExecutor:
-    """Bounded-window Farm task-parallel executor using ThreadPoolExecutor.
+    """Bounded-window thread-pool executor using ThreadPoolExecutor.
 
     Ideal for AES-256-GCM encryption/decryption because OpenSSL's C implementation
     releases the Python GIL during cryptographic operations and file I/O.
 
-    Farm pattern properties:
-    - **Bounded in-flight window** (`max_workers * 2` futures) applies backpressure
-      so very large vaults (100k+ files) do not allocate unbounded `Future` queues.
-    - **Longest Processing Time (LPT) scheduling** when `cost_fn` is provided starts
-      the largest files first to minimize tail-latency stragglers.
-    - **Order-preserving collector** returns results in exact original input order
-      and cancels queued work immediately on the first worker exception.
+    - Bounds in-flight futures (`max_workers * 2` by default) to avoid unbounded
+      memory growth on very large vaults.
+    - Supports optional Longest-Processing-Time (LPT) scheduling via `cost_fn` so
+      large files start first and minimize tail latency.
+    - Returns results in exact input order and cancels queued work on first error.
     """
 
     __slots__ = ("_max_in_flight", "_max_workers")
@@ -125,6 +123,3 @@ class ParallelThreadExecutor:
             raise
         pool.shutdown(wait=True)
         return cast(list[R], results)
-
-
-FarmExecutor = ParallelThreadExecutor
