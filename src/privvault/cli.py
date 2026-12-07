@@ -113,28 +113,41 @@ def _resolve_credential(
     *,
     prompt_text: str = "Enter vault password: ",
 ) -> Credential:
-    use_recovery = (
-        getattr(args, "use_recovery", False)
-        or getattr(args, "recovery_key", None) is not None
-        or getattr(args, "recovery_key_stdin", False)
-    )
+    has_pw_arg = getattr(args, "password", None) is not None
+    has_pw_stdin = getattr(args, "password_stdin", False)
+    has_rec_flag = getattr(args, "use_recovery", False)
+    has_rec_arg = getattr(args, "recovery_key", None) is not None
+    has_rec_stdin = getattr(args, "recovery_key_stdin", False)
+
+    if has_pw_arg and has_pw_stdin:
+        raise ValueError("Cannot specify both --password and --password-stdin.")
+    if has_rec_arg and has_rec_stdin:
+        raise ValueError("Cannot specify both --recovery-key and --recovery-key-stdin.")
+    use_recovery = has_rec_flag or has_rec_arg or has_rec_stdin
+    if use_recovery and (has_pw_arg or has_pw_stdin):
+        raise ValueError(
+            "Cannot combine password flags (--password/--password-stdin) with recovery key flags."
+        )
+
     if use_recovery:
         return RecoveryCredential(
             _prompt_recovery_key(
                 provided=getattr(args, "recovery_key", None),
-                from_stdin=getattr(args, "recovery_key_stdin", False),
+                from_stdin=has_rec_stdin,
             )
         )
     return PasswordCredential(
         _prompt_password(
             provided=getattr(args, "password", None),
-            from_stdin=getattr(args, "password_stdin", False),
+            from_stdin=has_pw_stdin,
             prompt=prompt_text,
         )
     )
 
 
 def _validate_recovery_out_path(rec_path: Path, vault_folder: Path) -> Path:
+    if rec_path.exists() and rec_path.is_dir():
+        raise ValueError(f"--recovery-out must be a file path, not a directory: {rec_path}")
     resolved_vault = vault_folder.resolve()
     resolved_rec = rec_path.resolve()
     if resolved_rec.is_relative_to(resolved_vault):
@@ -237,6 +250,8 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
         state.encrypt_in_place()
 
     if isinstance(state, UninitializedDir):
+        if args.password is not None and getattr(args, "password_stdin", False):
+            raise ValueError("Cannot specify both --password and --password-stdin.")
         if args.recovery_out:
             _validate_recovery_out_path(Path(args.recovery_out), folder)
         password = _prompt_new_password(
@@ -450,6 +465,8 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     if isinstance(state, UnlockedVault) and args.action == "decrypt":
         state.decrypt_in_place()
 
+    if args.recovery_key is not None and getattr(args, "recovery_key_stdin", False):
+        raise ValueError("Cannot specify both --recovery-key and --recovery-key-stdin.")
     quiet = getattr(args, "quiet", False)
     recovery_key = _prompt_recovery_key(
         provided=args.recovery_key,
