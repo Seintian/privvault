@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import struct
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -19,11 +17,9 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from privvault.errors import FormatError, IntegrityError
 from privvault.path_safety import (
-    TEMP_FILE_PREFIX,
     assert_within_vault,
+    atomic_target,
     normalize_relative_path,
-    place_file_no_overwrite,
-    replace_file_safe,
     unlink_file_safe,
     validate_safe_filename,
     validate_safe_relative_path,
@@ -243,27 +239,13 @@ def encrypt_file_in_place(
                 f"Refusing to overwrite existing encrypted file during encrypt: {target_path}"
             )
 
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=TEMP_FILE_PREFIX, dir=str(file_path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            try:
-                f_out = os.fdopen(tmp_fd, "wb")
-            except BaseException:
-                os.close(tmp_fd)
-                raise
-            with f_out, file_path.open("rb") as f_in:
-                f_out.write(fixed_header)
-                f_out.write(enc_meta)
-                stats = cipher.encrypt_stream(f_in, f_out, subkey.expose(), header_hash, base_nonce)
-                f_out.flush()
-                os.fsync(f_out.fileno())
-
-            # Atomically move encrypted file into place without overwriting an existing target.
-            place_file_no_overwrite(tmp_path, target_path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                unlink_file_safe(tmp_path, missing_ok=True)
-            raise
+        with (
+            atomic_target(target_path, allow_overwrite=False) as f_out,
+            file_path.open("rb") as f_in,
+        ):
+            f_out.write(fixed_header)
+            f_out.write(enc_meta)
+            stats = cipher.encrypt_stream(f_in, f_out, subkey.expose(), header_hash, base_nonce)
 
     unlink_file_safe(file_path)
     return FileOpResult(
@@ -288,57 +270,32 @@ def decrypt_file_in_place(
     All metadata and chunk authentication tags are verified BEFORE the plaintext file
     replaces the encrypted file on disk. On any failure, `enc_path` is left untouched.
     """
-    tmp_path: Path | None = None
-    try:
-        with enc_path.open("rb") as f_in:
-            header = read_file_header(f_in)
-            with derive_file_subkey(dek, header.file_salt) as subkey:
-                meta = _decrypt_and_validate_metadata(
-                    header,
-                    subkey,
-                    vault_root,
-                    enc_path=enc_path,
-                    root_resolved=root_resolved,
+    with enc_path.open("rb") as f_in:
+        header = read_file_header(f_in)
+        with derive_file_subkey(dek, header.file_salt) as subkey:
+            meta = _decrypt_and_validate_metadata(
+                header,
+                subkey,
+                vault_root,
+                enc_path=enc_path,
+                root_resolved=root_resolved,
+            )
+            restored_name = naming.resolve_decrypted_name(enc_path.name, meta.name)
+            target_path = enc_path.parent / restored_name
+            if target_path != enc_path and target_path.exists():
+                raise FileExistsError(
+                    f"Refusing to overwrite existing file during decrypt: {target_path}"
                 )
-                restored_name = naming.resolve_decrypted_name(enc_path.name, meta.name)
-                target_path = enc_path.parent / restored_name
-                if target_path != enc_path and target_path.exists():
-                    raise FileExistsError(
-                        f"Refusing to overwrite existing file during decrypt: {target_path}"
-                    )
 
-                tmp_fd, tmp_name = tempfile.mkstemp(
-                    prefix=TEMP_FILE_PREFIX, dir=str(enc_path.parent)
+            with atomic_target(target_path, allow_overwrite=(target_path == enc_path)) as f_out:
+                stats = cipher.decrypt_stream(
+                    f_in,
+                    f_out,
+                    subkey.expose(),
+                    header.header_hash,
+                    header.base_nonce,
+                    max_chunk_size=header.chunk_size,
                 )
-                tmp_path = Path(tmp_name)
-                try:
-                    f_out = os.fdopen(tmp_fd, "wb")
-                except BaseException:
-                    os.close(tmp_fd)
-                    raise
-                with f_out:
-                    stats = cipher.decrypt_stream(
-                        f_in,
-                        f_out,
-                        subkey.expose(),
-                        header.header_hash,
-                        header.base_nonce,
-                        max_chunk_size=header.chunk_size,
-                    )
-                    f_out.flush()
-                    os.fsync(f_out.fileno())
-
-        # Only reached after every chunk's AEAD tag and EOF check succeeded!
-        if target_path == enc_path:
-            replace_file_safe(tmp_path, target_path)
-        else:
-            place_file_no_overwrite(tmp_path, target_path)
-        tmp_path = None
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                unlink_file_safe(tmp_path, missing_ok=True)
-        raise
 
     unlink_file_safe(enc_path)
     return FileOpResult(

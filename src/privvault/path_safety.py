@@ -8,6 +8,7 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import BinaryIO
 
 from privvault.errors import PathSafetyError
 
@@ -167,8 +168,19 @@ def fsync_dir_safe(dir_path: Path) -> None:
         os.close(dir_fd)
 
 
-def atomic_write_bytes(target_path: Path, data: bytes, *, fsync_dir: bool = True) -> Path:
-    """Atomically write `data` to `target_path` with `0o600` temp permissions + fsync + replace."""
+@contextlib.contextmanager
+def atomic_target(
+    target_path: Path,
+    *,
+    allow_overwrite: bool = True,
+    fsync_dir: bool = False,
+) -> Iterator[BinaryIO]:
+    """RAII context manager for crash-safe atomic file creation or replacement.
+
+    Opens a `0o600` sibling `.pv.tmp.*` file, flushes + `fsync`s, closes the handle
+    before rename/link (required on Windows), and atomically places it at `target_path`.
+    Always cleans up the temp file on any exception.
+    """
     parent = target_path.parent
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=TEMP_FILE_PREFIX, dir=str(parent))
     tmp_path = Path(tmp_name)
@@ -179,16 +191,25 @@ def atomic_write_bytes(target_path: Path, data: bytes, *, fsync_dir: bool = True
             os.close(tmp_fd)
             raise
         with f_out:
-            f_out.write(data)
+            yield f_out
             f_out.flush()
             os.fsync(f_out.fileno())
-        replace_file_safe(tmp_path, target_path)
+        if allow_overwrite:
+            replace_file_safe(tmp_path, target_path)
+        else:
+            place_file_no_overwrite(tmp_path, target_path)
         if fsync_dir:
             fsync_dir_safe(parent)
     except BaseException:
         with contextlib.suppress(OSError):
             unlink_file_safe(tmp_path, missing_ok=True)
         raise
+
+
+def atomic_write_bytes(target_path: Path, data: bytes, *, fsync_dir: bool = True) -> Path:
+    """Atomically write `data` to `target_path` with `0o600` temp permissions + fsync + replace."""
+    with atomic_target(target_path, allow_overwrite=True, fsync_dir=fsync_dir) as f_out:
+        f_out.write(data)
     return target_path
 
 
