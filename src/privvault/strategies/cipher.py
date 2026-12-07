@@ -13,6 +13,7 @@ from privvault.errors import IntegrityError
 
 DEFAULT_CHUNK_SIZE = 64 * 1024  # 64 KiB
 MAX_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
+_PREALLOC_BUFFER_THRESHOLD = 256 * 1024  # 256 KiB cap for per-stream double-buffering
 NONCE_SIZE = 12  # 96-bit AES-GCM nonce
 GCM_TAG_SIZE = 16  # 128-bit AES-GCM tag
 
@@ -170,15 +171,53 @@ class Aes256GcmChunkCipher:
         total_plaintext = 0
 
         # Double-buffered preallocated bytearrays + zero-copy memoryview slices eliminate
-        # per-chunk bytes allocations during streaming encryption.
-        cur_buf = bytearray(self._chunk_size)
-        nxt_buf = bytearray(self._chunk_size)
-        cur_view = memoryview(cur_buf)
-        nxt_view = memoryview(nxt_buf)
+        # per-chunk bytes allocations for standard chunk sizes, while large chunk sizes
+        # (>256 KiB) stream via read_exact to avoid multi-MiB allocations on tiny files.
+        if self._chunk_size <= _PREALLOC_BUFFER_THRESHOLD:
+            cur_buf = bytearray(self._chunk_size)
+            nxt_buf = bytearray(self._chunk_size)
+            cur_view = memoryview(cur_buf)
+            nxt_view = memoryview(nxt_buf)
 
-        cur_len = _read_exact_into(in_stream, cur_buf)
-        if cur_len == 0:
-            # Empty file: emit a single authenticated empty final chunk.
+            cur_len = _read_exact_into(in_stream, cur_buf)
+            if cur_len == 0:
+                self._write_chunk(
+                    out_stream,
+                    aesgcm,
+                    aad_prefix,
+                    base_prefix,
+                    base_low,
+                    chunk_index,
+                    b"",
+                    is_final=True,
+                )
+                return CipherStats(chunk_count=1, total_plaintext_bytes=0)
+
+            while True:
+                nxt_len = _read_exact_into(in_stream, nxt_buf)
+                is_final = nxt_len == 0
+                self._write_chunk(
+                    out_stream,
+                    aesgcm,
+                    aad_prefix,
+                    base_prefix,
+                    base_low,
+                    chunk_index,
+                    cur_view[:cur_len],
+                    is_final=is_final,
+                )
+                total_plaintext += cur_len
+                chunk_index += 1
+                if is_final:
+                    break
+                cur_buf, nxt_buf = nxt_buf, cur_buf
+                cur_view, nxt_view = nxt_view, cur_view
+                cur_len = nxt_len
+
+            return CipherStats(chunk_count=chunk_index, total_plaintext_bytes=total_plaintext)
+
+        current = read_exact(in_stream, self._chunk_size)
+        if not current:
             self._write_chunk(
                 out_stream,
                 aesgcm,
@@ -192,8 +231,8 @@ class Aes256GcmChunkCipher:
             return CipherStats(chunk_count=1, total_plaintext_bytes=0)
 
         while True:
-            nxt_len = _read_exact_into(in_stream, nxt_buf)
-            is_final = nxt_len == 0
+            nxt = read_exact(in_stream, self._chunk_size)
+            is_final = len(nxt) == 0
             self._write_chunk(
                 out_stream,
                 aesgcm,
@@ -201,16 +240,14 @@ class Aes256GcmChunkCipher:
                 base_prefix,
                 base_low,
                 chunk_index,
-                cur_view[:cur_len],
+                current,
                 is_final=is_final,
             )
-            total_plaintext += cur_len
+            total_plaintext += len(current)
             chunk_index += 1
             if is_final:
                 break
-            cur_buf, nxt_buf = nxt_buf, cur_buf
-            cur_view, nxt_view = nxt_view, cur_view
-            cur_len = nxt_len
+            current = nxt
 
         return CipherStats(chunk_count=chunk_index, total_plaintext_bytes=total_plaintext)
 

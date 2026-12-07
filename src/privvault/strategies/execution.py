@@ -105,7 +105,7 @@ class ParallelThreadExecutor:
             indices.sort(key=lambda idx: cost_fn(items[idx]), reverse=True)
 
         results: list[R | None] = [None] * n_items
-        window = max(self._max_workers, self._max_in_flight)
+        window = self._max_in_flight
         pool = ThreadPoolExecutor(max_workers=min(self._max_workers, n_items))
         in_flight: dict[Future[R], int] = {}
         cursor = 0

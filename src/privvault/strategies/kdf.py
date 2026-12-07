@@ -72,6 +72,11 @@ class Argon2Params:
             raise ValueError(
                 f"Argon2id parallelism must be between 1 and {MAX_ARGON2_PARALLELISM}."
             )
+        if self.memory_cost < 8 * self.parallelism:
+            raise ValueError(
+                f"Argon2id memory_cost ({self.memory_cost}) must be >= 8 * parallelism "
+                f"({8 * self.parallelism})."
+            )
 
 
 class Argon2idStrategy:
