@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
 import json
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -19,10 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from privvault.errors import AuthenticationError, FormatError
 from privvault.path_safety import (
     MANIFEST_FILENAME,
-    TEMP_FILE_PREFIX,
-    fsync_dir_safe,
-    replace_file_safe,
-    unlink_file_safe,
+    atomic_write_bytes,
 )
 from privvault.recovery import parse_recovery_key
 from privvault.secret import SecretBytes
@@ -59,7 +54,7 @@ def generate_dek() -> SecretBytes:
     return SecretBytes(os.urandom(DEK_SIZE))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VaultManifest:
     """Authenticated manifest stored at `<vault_dir>/.privvault.meta`."""
 
@@ -321,6 +316,33 @@ def with_rotated_password(
     )
 
 
+def with_rotated_recovery_key(
+    manifest: VaultManifest,
+    dek: SecretBytes,
+    new_recovery_raw: SecretBytes,
+    *,
+    recovery_kdf: HkdfRecoveryStrategy | None = None,
+) -> VaultManifest:
+    """Rewrap Key Slot 2 with `new_recovery_raw` and recompute manifest HMAC."""
+    kdf = recovery_kdf or HkdfRecoveryStrategy.from_metadata(manifest.slots["recovery"])
+    new_slots = dict(manifest.slots)
+    new_slots["recovery"] = _build_recovery_slot(
+        dek.expose(), new_recovery_raw.expose(), manifest.vault_id, kdf
+    )
+    body = manifest.body_dict()
+    body["slots"] = new_slots
+    mac = _compute_manifest_hmac(body, dek.expose())
+    return VaultManifest(
+        version=manifest.version,
+        vault_id=manifest.vault_id,
+        state=manifest.state,
+        naming_mode=manifest.naming_mode,
+        chunk_size=manifest.chunk_size,
+        slots=new_slots,
+        hmac_sha256=mac,
+    )
+
+
 def manifest_path(vault_dir: Path) -> Path:
     """Return the path to `.privvault.meta` inside `vault_dir`."""
     return vault_dir / MANIFEST_FILENAME
@@ -328,22 +350,7 @@ def manifest_path(vault_dir: Path) -> Path:
 
 def write_manifest_atomic(vault_dir: Path, manifest: VaultManifest) -> Path:
     """Atomically write `.privvault.meta` inside `vault_dir` using temp-file + fsync + replace."""
-    target = manifest_path(vault_dir)
-    data = manifest.to_json_bytes()
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=TEMP_FILE_PREFIX, dir=str(vault_dir))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(tmp_fd, "wb") as f_out:
-            f_out.write(data)
-            f_out.flush()
-            os.fsync(f_out.fileno())
-        replace_file_safe(tmp_path, target)
-        fsync_dir_safe(vault_dir)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            unlink_file_safe(tmp_path, missing_ok=True)
-        raise
-    return target
+    return atomic_write_bytes(manifest_path(vault_dir), manifest.to_json_bytes(), fsync_dir=True)
 
 
 def read_manifest(vault_dir: Path) -> VaultManifest:
@@ -361,13 +368,16 @@ def read_manifest(vault_dir: Path) -> VaultManifest:
         if not isinstance(parsed, dict):
             raise ValueError("Manifest root must be a JSON object.")
 
-        version = int(parsed["version"])
+        raw_version = parsed["version"]
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raise ValueError("Manifest version must be an integer.")
+        version = raw_version
         if version != MANIFEST_VERSION:
             raise FormatError(f"Unsupported vault manifest version: {version}.")
 
-        vault_id = str(parsed["vault_id"])
-        if not vault_id:
-            raise ValueError("Missing vault_id.")
+        vault_id = parsed["vault_id"]
+        if not isinstance(vault_id, str) or not vault_id:
+            raise ValueError("Missing or non-string vault_id.")
 
         state = parsed["state"]
         if state not in ("locked", "unlocked"):
@@ -377,7 +387,10 @@ def read_manifest(vault_dir: Path) -> VaultManifest:
         if naming_mode not in ("obfuscated", "suffix"):
             raise ValueError(f"Invalid naming_mode: {naming_mode!r}")
 
-        chunk_size = int(parsed["chunk_size"])
+        raw_chunk_size = parsed["chunk_size"]
+        if isinstance(raw_chunk_size, bool) or not isinstance(raw_chunk_size, int):
+            raise ValueError("Manifest chunk_size must be an integer.")
+        chunk_size = raw_chunk_size
         if chunk_size <= 0 or chunk_size > MAX_CHUNK_SIZE:
             raise ValueError(f"Invalid chunk_size: {chunk_size}")
 
@@ -385,9 +398,9 @@ def read_manifest(vault_dir: Path) -> VaultManifest:
         if not isinstance(slots, dict) or "password" not in slots or "recovery" not in slots:
             raise ValueError("Missing required key slots ('password' and 'recovery').")
 
-        hmac_sha256 = str(parsed["hmac_sha256"])
-        if len(_b64d(hmac_sha256)) != 32:
-            raise ValueError("Invalid hmac_sha256 length.")
+        hmac_sha256 = parsed["hmac_sha256"]
+        if not isinstance(hmac_sha256, str) or len(_b64d(hmac_sha256)) != 32:
+            raise ValueError("Invalid hmac_sha256.")
     except FormatError:
         raise
     except Exception as exc:

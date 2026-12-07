@@ -9,7 +9,7 @@ import os
 import struct
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from cryptography.exceptions import InvalidTag
@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from privvault.errors import FormatError, IntegrityError
 from privvault.path_safety import (
     TEMP_FILE_PREFIX,
+    assert_within_vault,
     normalize_relative_path,
     replace_file_safe,
     unlink_file_safe,
@@ -31,6 +32,7 @@ from privvault.strategies.cipher import (
     MAX_CHUNK_SIZE,
     NONCE_SIZE,
     CipherStrategy,
+    read_exact,
 )
 from privvault.strategies.kdf import SALT_SIZE
 from privvault.strategies.naming import NamingStrategy
@@ -47,7 +49,7 @@ MAX_ENC_META_SIZE = 64 * 1024  # 64 KiB cap for encrypted filename/path metadata
 _FILE_HEADER_STRUCT = struct.Struct(">4sH16s12s12sII")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EncryptedFileHeader:
     """Parsed `.pvf` binary file header."""
 
@@ -65,7 +67,7 @@ class EncryptedFileHeader:
         return hashlib.sha256(self.fixed_header_bytes + self.enc_meta).digest()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FileMetadata:
     """Authenticated original file metadata stored inside a `.pvf` header."""
 
@@ -73,7 +75,7 @@ class FileMetadata:
     rel_path: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FileOpResult:
     """Result summary for an individual file encrypt/decrypt/verify operation."""
 
@@ -101,21 +103,9 @@ def _meta_aad(fixed_header_prefix: bytes) -> bytes:
     return b"privvault:v2:file-meta" + fixed_header_prefix
 
 
-def _read_exact(stream: BinaryIO, n: int) -> bytes:
-    chunks: list[bytes] = []
-    remaining = n
-    while remaining > 0:
-        data = stream.read(remaining)
-        if not data:
-            break
-        chunks.append(data)
-        remaining -= len(data)
-    return b"".join(chunks)
-
-
 def read_file_header(stream: BinaryIO) -> EncryptedFileHeader:
     """Read and structurally parse a `.pvf` header from `stream`."""
-    fixed = _read_exact(stream, _FILE_HEADER_STRUCT.size)
+    fixed = read_exact(stream, _FILE_HEADER_STRUCT.size)
     if len(fixed) < _FILE_HEADER_STRUCT.size:
         raise FormatError("File is too short to be a valid privvault `.pvf` file.")
 
@@ -131,7 +121,7 @@ def read_file_header(stream: BinaryIO) -> EncryptedFileHeader:
     if enc_meta_len == 0 or enc_meta_len > MAX_ENC_META_SIZE:
         raise FormatError(f"Invalid `.pvf` encrypted metadata length: {enc_meta_len}.")
 
-    enc_meta = _read_exact(stream, enc_meta_len)
+    enc_meta = read_exact(stream, enc_meta_len)
     if len(enc_meta) < enc_meta_len:
         raise IntegrityError("Truncated `.pvf` encrypted metadata header.")
 
@@ -150,9 +140,11 @@ def _decrypt_and_validate_metadata(
     header: EncryptedFileHeader,
     subkey: SecretBytes,
     vault_root: Path,
+    *,
+    enc_path: Path | None = None,
+    root_resolved: Path | None = None,
 ) -> FileMetadata:
     """Decrypt `.pvf` metadata and strictly validate restored filename and relative path."""
-    # Prefix without the trailing enc_meta_len field was used? Wait: we bind the full fixed header!
     aad = _meta_aad(header.fixed_header_bytes)
     try:
         raw_meta = AESGCM(subkey.expose()).decrypt(header.meta_nonce, header.enc_meta, aad)
@@ -174,7 +166,21 @@ def _decrypt_and_validate_metadata(
 
     safe_name = validate_safe_filename(name)
     normalized_rel_path = normalize_relative_path(rel_path)
-    validate_safe_relative_path(normalized_rel_path, vault_root)
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    validate_safe_relative_path(normalized_rel_path, vault_root, root_resolved=resolved_root)
+
+    if enc_path is not None:
+        rel_parent = PurePosixPath(normalized_rel_path).parent
+        expected_parent = (
+            resolved_root if str(rel_parent) == "." else resolved_root.joinpath(*rel_parent.parts)
+        ).resolve()
+        actual_parent = enc_path.parent.resolve()
+        if actual_parent != expected_parent:
+            raise IntegrityError(
+                f"Encrypted file '{enc_path.name}' appears to have been relocated inside the vault "
+                f"(expected directory '{rel_parent.as_posix()}')."
+            )
+
     return FileMetadata(name=safe_name, rel_path=normalized_rel_path)
 
 
@@ -184,11 +190,13 @@ def encrypt_file_in_place(
     dek: SecretBytes,
     cipher: CipherStrategy,
     naming: NamingStrategy,
+    *,
+    root_resolved: Path | None = None,
 ) -> FileOpResult:
     """Encrypt a single regular file in-place using crash-safe atomic temp replacement."""
-    root_resolved = vault_root.resolve()
-    file_resolved = file_path.resolve()
-    rel_path = normalize_relative_path(file_resolved.relative_to(root_resolved).as_posix())
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    file_resolved = assert_within_vault(file_path, vault_root, root_resolved=resolved_root)
+    rel_path = normalize_relative_path(file_resolved.relative_to(resolved_root).as_posix())
     original_name = validate_safe_filename(file_path.name)
 
     file_salt = os.urandom(SALT_SIZE)
@@ -219,18 +227,25 @@ def encrypt_file_in_place(
 
         target_name = naming.encrypted_name(original_name)
         target_path = file_path.parent / target_name
-        # Ensure obfuscated name doesn't accidentally collide with an existing file.
-        while target_path.exists() and naming.mode == "obfuscated":
-            target_name = naming.encrypted_name(original_name)
-            target_path = file_path.parent / target_name
+        if naming.mode == "obfuscated":
+            # Ensure obfuscated name doesn't accidentally collide with an existing file.
+            while target_path.exists():
+                target_name = naming.encrypted_name(original_name)
+                target_path = file_path.parent / target_name
+        elif target_path.exists():
+            raise FileExistsError(
+                f"Refusing to overwrite existing encrypted file during encrypt: {target_path}"
+            )
 
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=TEMP_FILE_PREFIX, dir=str(file_path.parent))
         tmp_path = Path(tmp_name)
         try:
-            with (
-                os.fdopen(tmp_fd, "wb") as f_out,
-                file_path.open("rb") as f_in,
-            ):
+            try:
+                f_out = os.fdopen(tmp_fd, "wb")
+            except BaseException:
+                os.close(tmp_fd)
+                raise
+            with f_out, file_path.open("rb") as f_in:
                 f_out.write(fixed_header)
                 f_out.write(enc_meta)
                 stats = cipher.encrypt_stream(f_in, f_out, subkey.expose(), header_hash, base_nonce)
@@ -259,6 +274,8 @@ def decrypt_file_in_place(
     dek: SecretBytes,
     cipher: CipherStrategy,
     naming: NamingStrategy,
+    *,
+    root_resolved: Path | None = None,
 ) -> FileOpResult:
     """Authenticate and decrypt a single `.pvf` file in-place via atomic temp replacement.
 
@@ -270,15 +287,30 @@ def decrypt_file_in_place(
         with enc_path.open("rb") as f_in:
             header = read_file_header(f_in)
             with derive_file_subkey(dek, header.file_salt) as subkey:
-                meta = _decrypt_and_validate_metadata(header, subkey, vault_root)
+                meta = _decrypt_and_validate_metadata(
+                    header,
+                    subkey,
+                    vault_root,
+                    enc_path=enc_path,
+                    root_resolved=root_resolved,
+                )
                 restored_name = naming.resolve_decrypted_name(enc_path.name, meta.name)
                 target_path = enc_path.parent / restored_name
+                if target_path != enc_path and target_path.exists():
+                    raise FileExistsError(
+                        f"Refusing to overwrite existing file during decrypt: {target_path}"
+                    )
 
                 tmp_fd, tmp_name = tempfile.mkstemp(
                     prefix=TEMP_FILE_PREFIX, dir=str(enc_path.parent)
                 )
                 tmp_path = Path(tmp_name)
-                with os.fdopen(tmp_fd, "wb") as f_out:
+                try:
+                    f_out = os.fdopen(tmp_fd, "wb")
+                except BaseException:
+                    os.close(tmp_fd)
+                    raise
+                with f_out:
                     stats = cipher.decrypt_stream(
                         f_in,
                         f_out,
@@ -290,6 +322,11 @@ def decrypt_file_in_place(
                     f_out.flush()
                     os.fsync(f_out.fileno())
 
+        # Re-check collision right before replacing (guards parallel workers in same dir).
+        if target_path != enc_path and target_path.exists():
+            raise FileExistsError(
+                f"Refusing to overwrite existing file during decrypt: {target_path}"
+            )
         # Only reached after every chunk's AEAD tag and EOF check succeeded!
         replace_file_safe(tmp_path, target_path)
         tmp_path = None
@@ -313,12 +350,20 @@ def verify_encrypted_file(
     vault_root: Path,
     dek: SecretBytes,
     cipher: CipherStrategy,
+    *,
+    root_resolved: Path | None = None,
 ) -> FileOpResult:
     """Verify a `.pvf` file's header, metadata, and every chunk's AEAD tag without writing disk."""
     with enc_path.open("rb") as f_in:
         header = read_file_header(f_in)
         with derive_file_subkey(dek, header.file_salt) as subkey:
-            meta = _decrypt_and_validate_metadata(header, subkey, vault_root)
+            meta = _decrypt_and_validate_metadata(
+                header,
+                subkey,
+                vault_root,
+                enc_path=enc_path,
+                root_resolved=root_resolved,
+            )
             stats = cipher.decrypt_stream(
                 f_in,
                 None,
