@@ -21,6 +21,11 @@ DEFAULT_ARGON2_MEMORY_COST = 65536  # KiB (64 MiB)
 DEFAULT_ARGON2_TIME_COST = 3
 DEFAULT_ARGON2_PARALLELISM = 4
 
+# Conservative upper bounds to prevent OOM / CPU DoS from untrusted `.privvault.meta` files
+MAX_ARGON2_MEMORY_COST = 4 * 1024 * 1024  # 4 GiB in KiB
+MAX_ARGON2_TIME_COST = 100
+MAX_ARGON2_PARALLELISM = 64
+
 RECOVERY_HKDF_INFO = b"privvault:v2:recovery-kek"
 
 
@@ -42,7 +47,7 @@ class KdfStrategy(Protocol):
         ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Argon2Params:
     """Parameters for Argon2id password key derivation."""
 
@@ -51,12 +56,22 @@ class Argon2Params:
     parallelism: int = DEFAULT_ARGON2_PARALLELISM
 
     def __post_init__(self) -> None:
-        if self.memory_cost < 8:
-            raise ValueError("Argon2id memory_cost must be >= 8 KiB.")
-        if self.time_cost < 1:
-            raise ValueError("Argon2id time_cost must be >= 1.")
-        if self.parallelism < 1:
-            raise ValueError("Argon2id parallelism must be >= 1.")
+        if isinstance(self.memory_cost, bool) or not isinstance(self.memory_cost, int):
+            raise ValueError("Argon2id memory_cost must be an integer.")
+        if isinstance(self.time_cost, bool) or not isinstance(self.time_cost, int):
+            raise ValueError("Argon2id time_cost must be an integer.")
+        if isinstance(self.parallelism, bool) or not isinstance(self.parallelism, int):
+            raise ValueError("Argon2id parallelism must be an integer.")
+        if self.memory_cost < 8 or self.memory_cost > MAX_ARGON2_MEMORY_COST:
+            raise ValueError(
+                f"Argon2id memory_cost must be between 8 and {MAX_ARGON2_MEMORY_COST} KiB."
+            )
+        if self.time_cost < 1 or self.time_cost > MAX_ARGON2_TIME_COST:
+            raise ValueError(f"Argon2id time_cost must be between 1 and {MAX_ARGON2_TIME_COST}.")
+        if self.parallelism < 1 or self.parallelism > MAX_ARGON2_PARALLELISM:
+            raise ValueError(
+                f"Argon2id parallelism must be between 1 and {MAX_ARGON2_PARALLELISM}."
+            )
 
 
 class Argon2idStrategy:
@@ -103,10 +118,22 @@ class Argon2idStrategy:
         if meta.get("kdf") != "argon2id":
             raise FormatError(f"Unsupported password slot KDF: {meta.get('kdf')!r}")
         try:
+            mem = meta["memory_cost"]
+            time_c = meta["time_cost"]
+            par = meta["parallelism"]
+            if (
+                isinstance(mem, bool)
+                or not isinstance(mem, int)
+                or isinstance(time_c, bool)
+                or not isinstance(time_c, int)
+                or isinstance(par, bool)
+                or not isinstance(par, int)
+            ):
+                raise ValueError("Argon2id parameters must be integers.")
             params = Argon2Params(
-                memory_cost=int(meta["memory_cost"]),
-                time_cost=int(meta["time_cost"]),
-                parallelism=int(meta["parallelism"]),
+                memory_cost=mem,
+                time_cost=time_c,
+                parallelism=par,
             )
         except Exception as exc:
             raise FormatError("Malformed Argon2id KDF metadata.") from exc

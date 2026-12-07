@@ -20,9 +20,11 @@ CHUNK_FLAG_INTERMEDIATE = 0x00
 CHUNK_FLAG_FINAL = 0x01
 
 _CHUNK_HEADER_STRUCT = struct.Struct(">IB")  # plaintext_len (u32), flags (u8)
+_CHUNK_AAD_TAIL_STRUCT = struct.Struct(">QBI")  # chunk_index (u64), flags (u8), pt_len (u32)
+_CHUNK_AAD_PREFIX = b"privvault:v2:chunk"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CipherStats:
     """Summary statistics for a streaming encrypt or decrypt operation."""
 
@@ -75,8 +77,8 @@ def derive_chunk_nonce(base_nonce: bytes, chunk_index: int) -> bytes:
         raise IntegrityError(f"Invalid base nonce length: {len(base_nonce)}.")
     if chunk_index < 0 or chunk_index >= (1 << 64):
         raise IntegrityError("Chunk index out of 64-bit range.")
-    counter_bytes = b"\x00\x00\x00\x00" + chunk_index.to_bytes(8, "big")
-    return bytes(a ^ b for a, b in zip(base_nonce, counter_bytes, strict=True))
+    base_low = int.from_bytes(base_nonce[4:], "big")
+    return base_nonce[:4] + (base_low ^ chunk_index).to_bytes(8, "big")
 
 
 def build_chunk_aad(
@@ -86,27 +88,52 @@ def build_chunk_aad(
     plaintext_len: int,
 ) -> bytes:
     """Build AAD binding header hash, chunk index, final-chunk flag, and plaintext length."""
-    flags = CHUNK_FLAG_FINAL if is_final else CHUNK_FLAG_INTERMEDIATE
+    # Branchless flag encoding: CHUNK_FLAG_INTERMEDIATE == 0x00, CHUNK_FLAG_FINAL == 0x01.
+    flags = int(is_final)
     return (
-        b"privvault:v2:chunk"
+        _CHUNK_AAD_PREFIX
         + header_hash
-        + chunk_index.to_bytes(8, "big")
-        + bytes([flags])
-        + plaintext_len.to_bytes(4, "big")
+        + _CHUNK_AAD_TAIL_STRUCT.pack(chunk_index, flags, plaintext_len)
     )
 
 
-def _read_exact(stream: BinaryIO, n: int) -> bytes:
+def read_exact(stream: BinaryIO, n: int) -> bytes:
     """Read up to `n` bytes, looping until `n` bytes are read or EOF is reached."""
-    chunks: list[bytes] = []
-    remaining = n
+    data = stream.read(n)
+    if len(data) == n or not data:
+        return data
+    chunks: list[bytes] = [data]
+    remaining = n - len(data)
     while remaining > 0:
-        data = stream.read(remaining)
-        if not data:
+        chunk = stream.read(remaining)
+        if not chunk:
             break
-        chunks.append(data)
-        remaining -= len(data)
+        chunks.append(chunk)
+        remaining -= len(chunk)
     return b"".join(chunks)
+
+
+_read_exact = read_exact
+
+
+def _read_exact_into(stream: BinaryIO, buf: bytearray) -> int:
+    """Fill `buf` from `stream` using zero-copy `readinto` when available, returning bytes read."""
+    readinto = getattr(stream, "readinto", None)
+    if readinto is None:
+        data = read_exact(stream, len(buf))
+        n = len(data)
+        buf[:n] = data
+        return n
+
+    view = memoryview(buf)
+    total = 0
+    size = len(buf)
+    while total < size:
+        n_read = readinto(view[total:])
+        if not n_read:
+            break
+        total += n_read
+    return total
 
 
 class Aes256GcmChunkCipher:
@@ -133,31 +160,57 @@ class Aes256GcmChunkCipher:
         header_hash: bytes,
         base_nonce: bytes,
     ) -> CipherStats:
+        if len(base_nonce) != NONCE_SIZE:
+            raise IntegrityError(f"Invalid base nonce length: {len(base_nonce)}.")
         aesgcm = AESGCM(key)
+        base_prefix = base_nonce[:4]
+        base_low = int.from_bytes(base_nonce[4:], "big")
+        aad_prefix = _CHUNK_AAD_PREFIX + header_hash
         chunk_index = 0
         total_plaintext = 0
 
-        # Read one chunk ahead so we know whether the current chunk is the final chunk
-        # without emitting a redundant empty trailing chunk on exact boundaries.
-        current = _read_exact(in_stream, self._chunk_size)
-        if not current:
+        # Double-buffered preallocated bytearrays + zero-copy memoryview slices eliminate
+        # per-chunk bytes allocations during streaming encryption.
+        cur_buf = bytearray(self._chunk_size)
+        nxt_buf = bytearray(self._chunk_size)
+        cur_view = memoryview(cur_buf)
+        nxt_view = memoryview(nxt_buf)
+
+        cur_len = _read_exact_into(in_stream, cur_buf)
+        if cur_len == 0:
             # Empty file: emit a single authenticated empty final chunk.
             self._write_chunk(
-                out_stream, aesgcm, header_hash, base_nonce, chunk_index, b"", is_final=True
+                out_stream,
+                aesgcm,
+                aad_prefix,
+                base_prefix,
+                base_low,
+                chunk_index,
+                b"",
+                is_final=True,
             )
             return CipherStats(chunk_count=1, total_plaintext_bytes=0)
 
         while True:
-            nxt = _read_exact(in_stream, self._chunk_size)
-            is_final = len(nxt) == 0
+            nxt_len = _read_exact_into(in_stream, nxt_buf)
+            is_final = nxt_len == 0
             self._write_chunk(
-                out_stream, aesgcm, header_hash, base_nonce, chunk_index, current, is_final=is_final
+                out_stream,
+                aesgcm,
+                aad_prefix,
+                base_prefix,
+                base_low,
+                chunk_index,
+                cur_view[:cur_len],
+                is_final=is_final,
             )
-            total_plaintext += len(current)
+            total_plaintext += cur_len
             chunk_index += 1
             if is_final:
                 break
-            current = nxt
+            cur_buf, nxt_buf = nxt_buf, cur_buf
+            cur_view, nxt_view = nxt_view, cur_view
+            cur_len = nxt_len
 
         return CipherStats(chunk_count=chunk_index, total_plaintext_bytes=total_plaintext)
 
@@ -171,13 +224,18 @@ class Aes256GcmChunkCipher:
         *,
         max_chunk_size: int | None = None,
     ) -> CipherStats:
+        if len(base_nonce) != NONCE_SIZE:
+            raise IntegrityError(f"Invalid base nonce length: {len(base_nonce)}.")
         aesgcm = AESGCM(key)
+        base_prefix = base_nonce[:4]
+        base_low = int.from_bytes(base_nonce[4:], "big")
+        aad_prefix = _CHUNK_AAD_PREFIX + header_hash
         limit = max_chunk_size if max_chunk_size is not None else self._chunk_size
         chunk_index = 0
         total_plaintext = 0
 
         while True:
-            frame_header = _read_exact(in_stream, _CHUNK_HEADER_STRUCT.size)
+            frame_header = read_exact(in_stream, _CHUNK_HEADER_STRUCT.size)
             if len(frame_header) == 0:
                 raise IntegrityError(
                     f"Encrypted stream truncated before final chunk (expected chunk {chunk_index})."
@@ -194,7 +252,7 @@ class Aes256GcmChunkCipher:
                 )
 
             expected_ct_len = pt_len + GCM_TAG_SIZE
-            ciphertext = _read_exact(in_stream, expected_ct_len)
+            ciphertext = read_exact(in_stream, expected_ct_len)
             if len(ciphertext) < expected_ct_len:
                 raise IntegrityError(
                     f"Encrypted stream truncated inside chunk {chunk_index} "
@@ -202,8 +260,8 @@ class Aes256GcmChunkCipher:
                 )
 
             is_final = flags == CHUNK_FLAG_FINAL
-            nonce = derive_chunk_nonce(base_nonce, chunk_index)
-            aad = build_chunk_aad(header_hash, chunk_index, is_final, pt_len)
+            nonce = base_prefix + (base_low ^ chunk_index).to_bytes(8, "big")
+            aad = aad_prefix + _CHUNK_AAD_TAIL_STRUCT.pack(chunk_index, flags, pt_len)
             try:
                 plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
             except InvalidTag as exc:
@@ -232,16 +290,18 @@ class Aes256GcmChunkCipher:
     def _write_chunk(
         out_stream: BinaryIO,
         aesgcm: AESGCM,
-        header_hash: bytes,
-        base_nonce: bytes,
+        aad_prefix: bytes,
+        base_prefix: bytes,
+        base_low: int,
         chunk_index: int,
-        plaintext: bytes,
+        plaintext: bytes | memoryview,
         *,
         is_final: bool,
     ) -> None:
-        flags = CHUNK_FLAG_FINAL if is_final else CHUNK_FLAG_INTERMEDIATE
-        nonce = derive_chunk_nonce(base_nonce, chunk_index)
-        aad = build_chunk_aad(header_hash, chunk_index, is_final, len(plaintext))
+        flags = int(is_final)
+        pt_len = len(plaintext)
+        nonce = base_prefix + (base_low ^ chunk_index).to_bytes(8, "big")
+        aad = aad_prefix + _CHUNK_AAD_TAIL_STRUCT.pack(chunk_index, flags, pt_len)
         ciphertext = aesgcm.encrypt(nonce, plaintext, aad)
-        out_stream.write(_CHUNK_HEADER_STRUCT.pack(len(plaintext), flags))
+        out_stream.write(_CHUNK_HEADER_STRUCT.pack(pt_len, flags))
         out_stream.write(ciphertext)
