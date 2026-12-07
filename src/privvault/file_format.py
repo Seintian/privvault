@@ -22,6 +22,7 @@ from privvault.path_safety import (
     TEMP_FILE_PREFIX,
     assert_within_vault,
     normalize_relative_path,
+    place_file_no_overwrite,
     replace_file_safe,
     unlink_file_safe,
     validate_safe_filename,
@@ -166,6 +167,11 @@ def _decrypt_and_validate_metadata(
 
     safe_name = validate_safe_filename(name)
     normalized_rel_path = normalize_relative_path(rel_path)
+    if PurePosixPath(normalized_rel_path).name != safe_name:
+        raise FormatError(
+            f"Inconsistent `.pvf` metadata: name {safe_name!r} does not match "
+            f"rel_path basename {PurePosixPath(normalized_rel_path).name!r}."
+        )
     resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
     validate_safe_relative_path(normalized_rel_path, vault_root, root_resolved=resolved_root)
 
@@ -252,8 +258,8 @@ def encrypt_file_in_place(
                 f_out.flush()
                 os.fsync(f_out.fileno())
 
-            # Atomically move encrypted file into place, then remove plaintext original.
-            replace_file_safe(tmp_path, target_path)
+            # Atomically move encrypted file into place without overwriting an existing target.
+            place_file_no_overwrite(tmp_path, target_path)
         except BaseException:
             with contextlib.suppress(OSError):
                 unlink_file_safe(tmp_path, missing_ok=True)
@@ -322,13 +328,11 @@ def decrypt_file_in_place(
                     f_out.flush()
                     os.fsync(f_out.fileno())
 
-        # Re-check collision right before replacing (guards parallel workers in same dir).
-        if target_path != enc_path and target_path.exists():
-            raise FileExistsError(
-                f"Refusing to overwrite existing file during decrypt: {target_path}"
-            )
         # Only reached after every chunk's AEAD tag and EOF check succeeded!
-        replace_file_safe(tmp_path, target_path)
+        if target_path == enc_path:
+            replace_file_safe(tmp_path, target_path)
+        else:
+            place_file_no_overwrite(tmp_path, target_path)
         tmp_path = None
     except BaseException:
         if tmp_path is not None:

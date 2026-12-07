@@ -130,6 +130,27 @@ def replace_file_safe(src: Path, dst: Path) -> None:
             raise
 
 
+def place_file_no_overwrite(src: Path, dst: Path) -> None:
+    """Atomically place `src` at `dst` without overwriting an existing file.
+
+    Uses kernel-atomic `os.link(src, dst)` + `unlink(src)` on filesystems that support
+    hard links (ext4, XFS, btrfs, APFS, NTFS) to eliminate parallel-worker TOCTOU races,
+    falling back to an existence check + `replace_file_safe` on FAT32/exFAT.
+    """
+    if dst.exists():
+        raise FileExistsError(f"Refusing to overwrite existing file: {dst}")
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise FileExistsError(f"Refusing to overwrite existing file: {dst}") from None
+    except OSError:
+        if dst.exists():
+            raise FileExistsError(f"Refusing to overwrite existing file: {dst}") from None
+        replace_file_safe(src, dst)
+    else:
+        unlink_file_safe(src, missing_ok=True)
+
+
 def fsync_dir_safe(dir_path: Path) -> None:
     """Best-effort fsync of a directory entry on POSIX systems (no-op on Windows)."""
     if os.name == "nt":
@@ -244,12 +265,11 @@ def walk_vault_regular_files(
                 continue
             fpath = current / fname
             if is_temp_file(fname):
-                if cleanup_temps:
-                    if fpath.is_symlink():
-                        assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
-                        continue
-                    if fpath.is_file():
-                        unlink_file_safe(fpath, missing_ok=True)
+                if fpath.is_symlink():
+                    assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
+                    continue
+                if cleanup_temps and fpath.is_file():
+                    unlink_file_safe(fpath, missing_ok=True)
                 continue
             if fpath.is_symlink():
                 assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
