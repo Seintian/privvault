@@ -12,7 +12,7 @@ Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 cd privvault
-uv sync --all-extras
+uv sync
 uv run privvault --help
 ```
 
@@ -80,14 +80,26 @@ privvault recover /path/to/secrets
 
 | Command | Description |
 | --- | --- |
-| `privvault encrypt <folder> [--keep-names] [--recovery-out <file>] [--sequential] [--workers N]` | Initializes `.privvault.meta` (for new folders) or authenticates an `unlocked` vault, then recursively encrypts plaintext files in-place with crash-safe atomic replacement. |
-| `privvault decrypt <folder> [--use-recovery] [--remove-meta] [--sequential] [--workers N]` | Verifies and decrypts all `.pvf` files in-place back to their original filenames and contents, updating `.privvault.meta` to `unlocked` (or removing it with `--remove-meta`). |
-| `privvault verify <folder> [--use-recovery] [--sequential] [--workers N]` | Authenticates `.privvault.meta` HMAC and verifies every `.pvf` file's metadata and chunk AEAD tags without modifying disk. |
-| `privvault passwd <folder> [--use-recovery]` | Rotates Key Slot 1 with a fresh Argon2id salt/KEK in-place without re-encrypting any files. |
-| `privvault recover <folder> [--action decrypt\|reset-password] [--remove-meta]` | Failover recovery using the 256-bit recovery key: decrypt in-place or reset the password. |
-| `privvault status <folder>` | Reports vault state (`uninitialized`, `locked`, `unlocked`), vault ID, naming strategy, encrypted/plaintext file counts, and manifest structural integrity without requiring a password. |
+| `privvault encrypt <folder> [--keep-names] [--recovery-out <file>] [--sequential] [--workers N] [-q]` | Initializes `.privvault.meta` (for new folders) or authenticates an `unlocked` vault, then recursively encrypts plaintext files in-place with crash-safe atomic replacement. |
+| `privvault decrypt <folder> [--use-recovery] [--remove-meta] [--sequential] [--workers N] [-q]` | Verifies and decrypts all `.pvf` files in-place back to their original filenames and contents, updating `.privvault.meta` to `unlocked` (or removing it with `--remove-meta`). |
+| `privvault verify <folder> [--use-recovery] [--sequential] [--workers N] [-q]` | Authenticates `.privvault.meta` HMAC and verifies every `.pvf` file's metadata, directory binding, and chunk AEAD tags without modifying disk. |
+| `privvault passwd <folder> [--use-recovery] [-q]` | Rotates Key Slot 1 with a fresh Argon2id salt/KEK in-place without re-encrypting any files. |
+| `privvault rotate-recovery <folder> [--use-recovery] [--recovery-out <file>] [-q]` | Rotates Key Slot 2 with a fresh 256-bit recovery key in-place without re-encrypting any files. |
+| `privvault recover <folder> [--action decrypt\|reset-password] [--remove-meta] [-q]` | Failover recovery using the 256-bit recovery key: decrypt in-place or reset the password. |
+| `privvault status <folder> [--json]` | Reports vault state (`uninitialized`, `locked`, `unlocked`), vault ID, naming strategy, encrypted/plaintext file counts, and manifest structural integrity without requiring a password. |
 
-For non-interactive automation, credentials can also be provided via `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables (or `--password` / `--recovery-key`).
+For non-interactive automation, prefer `--password-stdin` / `--recovery-key-stdin` or `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables. Avoid `--password` / `--recovery-key` CLI flags on shared multi-user machines, as arguments can be visible in process listings and shell history.
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Domain/validation/authentication/integrity/state error |
+| `2` | Invalid or corrupted `.privvault.meta` manifest (`status`) |
+| `3` | Storage/media I/O error (e.g. `EIO`, `ENOSPC`, broken pipe) |
+| `4` | Unexpected internal error (re-run with `--debug` for traceback) |
+| `130` | Interrupted by user (`Ctrl+C`) |
 
 ---
 
@@ -186,8 +198,12 @@ Every initialized vault contains a single manifest file at `<vault_dir>/.privvau
 ## Development & Testing
 
 ```bash
-uv sync --all-extras
+uv sync
 uv run ruff check .
 uv run ruff format --check .
-uv run pytest -v --cov=privvault
+uv run mypy src tests benchmarks
+uv run pytest -v --cov=privvault --cov-fail-under=95
+uv run python benchmarks/run_benchmarks.py --quick
 ```
+
+See [SECURITY.md](SECURITY.md) for the threat model, known limitations, and vulnerability reporting policy. Licensed under [GNU GPL v3.0](LICENSE).
