@@ -29,6 +29,8 @@ def validate_safe_filename(name: str) -> str:
         raise PathSafetyError(f"Filename attempts directory traversal: {name!r}")
     if name == MANIFEST_FILENAME:
         raise PathSafetyError(f"Filename collides with reserved vault manifest: {name!r}")
+    if is_temp_file(name):
+        raise PathSafetyError(f"Filename collides with reserved temp file prefix: {name!r}")
     if ":" in name:
         raise PathSafetyError(f"Filename contains unsafe drive/stream colon syntax: {name!r}")
     if PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute():
@@ -107,24 +109,32 @@ def is_manifest_file(filename: str) -> bool:
     return filename == MANIFEST_FILENAME
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if `path` is a symlink or a Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(callable(is_junction) and is_junction())
+
+
 def unlink_file_safe(path: Path, *, missing_ok: bool = False) -> None:
     """Unlink `path`, clearing read-only attributes on Windows if necessary."""
     try:
         path.unlink(missing_ok=missing_ok)
     except PermissionError:
-        if path.exists():
+        if os.name == "nt" and not path.is_symlink() and path.exists():
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
             path.unlink(missing_ok=missing_ok)
-        elif not missing_ok:
+        elif not missing_ok or path.exists() or path.is_symlink():
             raise
 
 
 def replace_file_safe(src: Path, dst: Path) -> None:
-    """Atomically replace `dst` with `src`, clearing read-only target attributes if needed."""
+    """Atomically replace `dst` with `src`, clearing read-only target attributes on Windows."""
     try:
         os.replace(src, dst)
     except PermissionError:
-        if dst.exists():
+        if os.name == "nt" and not dst.is_symlink() and dst.exists():
             os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
             os.replace(src, dst)
         else:
@@ -138,14 +148,14 @@ def place_file_no_overwrite(src: Path, dst: Path) -> None:
     hard links (ext4, XFS, btrfs, APFS, NTFS) to eliminate parallel-worker TOCTOU races,
     falling back to an existence check + `replace_file_safe` on FAT32/exFAT.
     """
-    if dst.exists():
+    if dst.exists() or dst.is_symlink():
         raise FileExistsError(f"Refusing to overwrite existing file: {dst}")
     try:
         os.link(src, dst)
     except FileExistsError:
         raise FileExistsError(f"Refusing to overwrite existing file: {dst}") from None
     except OSError:
-        if dst.exists():
+        if dst.exists() or dst.is_symlink():
             raise FileExistsError(f"Refusing to overwrite existing file: {dst}") from None
         replace_file_safe(src, dst)
     else:
@@ -229,8 +239,8 @@ def cleanup_stale_temp_files(vault_root: Path) -> int:
         safe_dirnames: list[str] = []
         for dname in dirnames:
             dpath = current / dname
-            if dpath.is_symlink():
-                assert_within_vault(dpath, root_resolved)
+            if _is_symlink_or_junction(dpath):
+                assert_within_vault(dpath, root_resolved, root_resolved=root_resolved)
                 continue
             safe_dirnames.append(dname)
         dirnames[:] = safe_dirnames
@@ -275,25 +285,22 @@ def walk_vault_regular_files(
         safe_dirnames: list[str] = []
         for dname in dirnames:
             dpath = current / dname
-            if dpath.is_symlink():
+            if _is_symlink_or_junction(dpath):
                 assert_within_vault(dpath, root_resolved, root_resolved=root_resolved)
                 continue
             safe_dirnames.append(dname)
         dirnames[:] = safe_dirnames
 
         for fname in filenames:
-            if is_manifest_file(fname):
-                continue
             fpath = current / fname
-            if is_temp_file(fname):
-                if fpath.is_symlink():
-                    assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
-                    continue
-                if cleanup_temps and fpath.is_file():
-                    unlink_file_safe(fpath, missing_ok=True)
-                continue
             if fpath.is_symlink():
                 assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
+                continue
+            if current == root_resolved and is_manifest_file(fname):
+                continue
+            if is_temp_file(fname):
+                if cleanup_temps and fpath.is_file():
+                    unlink_file_safe(fpath, missing_ok=True)
                 continue
             if fpath.is_file():
                 yield fpath

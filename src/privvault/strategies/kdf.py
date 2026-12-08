@@ -6,11 +6,12 @@ import base64
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from argon2.exceptions import HashingError
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from privvault.errors import FormatError
+from privvault.errors import FormatError, PrivVaultError
 from privvault.secret import SecretBytes
 
 KEK_SIZE = 32  # 256-bit
@@ -98,15 +99,18 @@ class Argon2idStrategy:
             raise ValueError("Password secret must not be empty.")
         if len(salt) < 8:
             raise ValueError("Salt must be at least 8 bytes.")
-        raw_kek = hash_secret_raw(
-            secret=secret,
-            salt=salt,
-            time_cost=self._params.time_cost,
-            memory_cost=self._params.memory_cost,
-            parallelism=self._params.parallelism,
-            hash_len=KEK_SIZE,
-            type=Type.ID,
-        )
+        try:
+            raw_kek = hash_secret_raw(
+                secret=secret,
+                salt=salt,
+                time_cost=self._params.time_cost,
+                memory_cost=self._params.memory_cost,
+                parallelism=self._params.parallelism,
+                hash_len=KEK_SIZE,
+                type=Type.ID,
+            )
+        except HashingError as exc:
+            raise PrivVaultError(f"Argon2id key derivation failed: {exc}") from exc
         return SecretBytes(raw_kek)
 
     def metadata(self, salt: bytes) -> dict[str, Any]:

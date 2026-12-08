@@ -758,7 +758,11 @@ def get_vault_status(folder: str | Path) -> VaultStatus:
         raise NotADirectoryError(f"Vault path is not a directory: {root}")
 
     all_files = list(walk_vault_regular_files(root))
-    encrypted_count = sum(1 for f in all_files if f.name.endswith(ENCRYPTED_SUFFIX))
+    encrypted_count = sum(
+        1
+        for f in all_files
+        if f.name.endswith(ENCRYPTED_SUFFIX) and len(f.name) > len(ENCRYPTED_SUFFIX)
+    )
     plaintext_count = len(all_files) - encrypted_count
 
     if not manifest_path(root).exists():

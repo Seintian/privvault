@@ -68,7 +68,9 @@ def parse_recovery_key(formatted: str) -> SecretBytes:
         raise RecoveryKeyError("Recovery key has invalid trailing bits.")
 
     expected_checksum = _recovery_checksum(raw)
-    if not hmac.compare_digest(provided_checksum, expected_checksum):
+    if not provided_checksum.isascii() or not hmac.compare_digest(
+        provided_checksum, expected_checksum
+    ):
         raise RecoveryKeyError("Recovery key checksum mismatch. Please double-check for typos.")
     return SecretBytes(raw)
 

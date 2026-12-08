@@ -14,7 +14,7 @@ from typing import Any, Literal
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from privvault.errors import AuthenticationError, FormatError
+from privvault.errors import AuthenticationError, FormatError, PathSafetyError
 from privvault.path_safety import (
     MANIFEST_FILENAME,
     atomic_write_bytes,
@@ -381,10 +381,13 @@ def _validate_slot_structure(slot_name: str, slot: Any) -> None:
 def read_manifest(vault_dir: Path) -> VaultManifest:
     """Read and structurally validate `.privvault.meta` without requiring a password."""
     path = manifest_path(vault_dir)
+    if path.is_symlink():
+        raise PathSafetyError(f"Vault manifest must not be a symlink: {path}")
     if not path.is_file():
         raise FormatError(f"Vault manifest not found: {path}")
 
-    raw_bytes = path.read_bytes()
+    with path.open("rb") as f_in:
+        raw_bytes = f_in.read(MAX_MANIFEST_BYTES + 1)
     if len(raw_bytes) > MAX_MANIFEST_BYTES:
         raise FormatError("Vault manifest exceeds maximum allowed size.")
 

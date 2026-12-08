@@ -824,6 +824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         FileExistsError,
         FileNotFoundError,
         NotADirectoryError,
+        EOFError,
     ) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
