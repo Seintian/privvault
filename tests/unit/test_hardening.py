@@ -254,7 +254,8 @@ def test_path_safety_atomic_write_and_fallbacks(
     if os.name != "nt":
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
-    # PermissionError fallback in unlink_file_safe & replace_file_safe
+    # PermissionError fallback in unlink_file_safe & replace_file_safe (Windows read-only semantics)
+    monkeypatch.setattr("privvault.path_safety._is_windows", lambda: True)
     ro = tmp_path / "ro.txt"
     ro.write_bytes(b"1")
     calls = {"unlink": 0, "replace": 0}

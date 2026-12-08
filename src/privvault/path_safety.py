@@ -109,6 +109,11 @@ def is_manifest_file(filename: str) -> bool:
     return filename == MANIFEST_FILENAME
 
 
+def _is_windows() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt"
+
+
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True if `path` is a symlink or a Windows NTFS junction."""
     if path.is_symlink():
@@ -122,7 +127,7 @@ def unlink_file_safe(path: Path, *, missing_ok: bool = False) -> None:
     try:
         path.unlink(missing_ok=missing_ok)
     except PermissionError:
-        if os.name == "nt" and not path.is_symlink() and path.exists():
+        if _is_windows() and not path.is_symlink() and path.exists():
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
             path.unlink(missing_ok=missing_ok)
         elif not missing_ok or path.exists() or path.is_symlink():
@@ -134,7 +139,7 @@ def replace_file_safe(src: Path, dst: Path) -> None:
     try:
         os.replace(src, dst)
     except PermissionError:
-        if os.name == "nt" and not dst.is_symlink() and dst.exists():
+        if _is_windows() and not dst.is_symlink() and dst.exists():
             os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
             os.replace(src, dst)
         else:
