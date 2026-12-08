@@ -469,7 +469,7 @@ def test_secure_unlink_file_shred_and_cli_shred_flag(
 
     # Verify secure_unlink_file overwrites with zeros before unlinking
     written_chunks: list[bytes] = []
-    orig_open = Path.open
+    orig_open_no_follow = open_no_follow
 
     class _SpyFile:
         def __init__(self, inner: io.RawIOBase) -> None:
@@ -494,13 +494,13 @@ def test_secure_unlink_file_shred_and_cli_shred_flag(
         def truncate(self, size: int) -> int:
             return self._inner.truncate(size)
 
-    def _spy_open(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
-        f = orig_open(self, mode, *args, **kwargs)  # type: ignore[call-overload]
-        if self == secret_file and "r+b" in mode:
-            return _SpyFile(f)
+    def _spy_open_no_follow(path: Path, mode: str = "rb", *, buffering: int = -1) -> object:
+        f = orig_open_no_follow(path, mode, buffering=buffering)
+        if path == secret_file and "r+b" in mode:
+            return _SpyFile(f)  # type: ignore[arg-type]
         return f
 
-    monkeypatch.setattr(Path, "open", _spy_open)
+    monkeypatch.setattr("privvault.path_safety.open_no_follow", _spy_open_no_follow)
     secure_unlink_file(secret_file, shred=True)
     assert not secret_file.exists()
     assert sum(len(c) for c in written_chunks) == len(b"SENSITIVE" * 1000)
