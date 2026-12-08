@@ -152,6 +152,7 @@ def create_manifest(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     password_kdf: Argon2idStrategy | None = None,
     recovery_kdf: HkdfRecoveryStrategy | None = None,
+    vault_id: str | None = None,
 ) -> VaultManifest:
     """Create a new authenticated VaultManifest with Password and Recovery key slots."""
     if chunk_size <= 0 or chunk_size > MAX_CHUNK_SIZE:
@@ -159,18 +160,20 @@ def create_manifest(
     if naming_mode not in ("obfuscated", "suffix"):
         raise ValueError(f"Unsupported naming_mode: {naming_mode!r}")
 
-    vault_id = os.urandom(VAULT_ID_SIZE).hex()
+    resolved_vault_id = vault_id if vault_id is not None else os.urandom(VAULT_ID_SIZE).hex()
     pw_kdf = password_kdf or Argon2idStrategy()
     rec_kdf = recovery_kdf or HkdfRecoveryStrategy()
     dek_bytes = dek.expose()
 
     slots = {
-        "password": _build_password_slot(dek_bytes, password, vault_id, pw_kdf),
-        "recovery": _build_recovery_slot(dek_bytes, recovery_raw.expose(), vault_id, rec_kdf),
+        "password": _build_password_slot(dek_bytes, password, resolved_vault_id, pw_kdf),
+        "recovery": _build_recovery_slot(
+            dek_bytes, recovery_raw.expose(), resolved_vault_id, rec_kdf
+        ),
     }
     body: dict[str, Any] = {
         "version": MANIFEST_VERSION,
-        "vault_id": vault_id,
+        "vault_id": resolved_vault_id,
         "state": state,
         "naming_mode": naming_mode,
         "chunk_size": chunk_size,
@@ -179,7 +182,7 @@ def create_manifest(
     mac = _compute_manifest_hmac(body, dek_bytes)
     return VaultManifest(
         version=MANIFEST_VERSION,
-        vault_id=vault_id,
+        vault_id=resolved_vault_id,
         state=state,
         naming_mode=naming_mode,
         chunk_size=chunk_size,

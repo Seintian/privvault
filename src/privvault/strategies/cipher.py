@@ -357,6 +357,150 @@ class Aes256GcmChunkCipher:
             pt_view.release()
             _zeroize_buffer(pt_buf)
 
+    def rekey_stream(
+        self,
+        in_stream: BinaryIO,
+        out_stream: BinaryIO,
+        old_key: bytes,
+        old_header_hash: bytes,
+        old_base_nonce: bytes,
+        new_key: bytes,
+        new_header_hash: bytes,
+        new_base_nonce: bytes,
+        *,
+        max_chunk_size: int | None = None,
+    ) -> CipherStats:
+        """Stream-rekey chunks directly from `old_key` to `new_key` in RAM (O(chunk_size))."""
+        if len(old_base_nonce) != NONCE_SIZE or len(new_base_nonce) != NONCE_SIZE:
+            raise IntegrityError("Invalid base nonce length for stream rekey.")
+        limit = max_chunk_size if max_chunk_size is not None else self._chunk_size
+        if limit <= 0 or limit > MAX_CHUNK_SIZE:
+            raise ValueError(f"max_chunk_size must be between 1 and {MAX_CHUNK_SIZE}.")
+
+        old_aesgcm = AESGCM(old_key)
+        new_aesgcm = AESGCM(new_key)
+        old_base_low = int.from_bytes(old_base_nonce[4:], "big")
+        new_base_low = int.from_bytes(new_base_nonce[4:], "big")
+        old_nonce_buf = bytearray(old_base_nonce)
+        new_nonce_buf = bytearray(new_base_nonce)
+
+        old_aad_prefix = _CHUNK_AAD_PREFIX + old_header_hash
+        old_aad_offset = len(old_aad_prefix)
+        old_aad_buf = bytearray(old_aad_offset + _CHUNK_AAD_TAIL_STRUCT.size)
+        old_aad_buf[:old_aad_offset] = old_aad_prefix
+
+        new_aad_prefix = _CHUNK_AAD_PREFIX + new_header_hash
+        new_aad_offset = len(new_aad_prefix)
+        new_aad_buf = bytearray(new_aad_offset + _CHUNK_AAD_TAIL_STRUCT.size)
+        new_aad_buf[:new_aad_offset] = new_aad_prefix
+
+        header_size = _CHUNK_HEADER_STRUCT.size
+        header_buf = bytearray(header_size)
+        header_view = memoryview(header_buf)
+        ct_buf = bytearray()
+        ct_view = memoryview(ct_buf)
+        pt_buf = bytearray()
+        pt_view = memoryview(pt_buf)
+        frame_buf = bytearray()
+        frame_view = memoryview(frame_buf)
+        chunk_index = 0
+        total_plaintext = 0
+
+        try:
+            while True:
+                hdr_len = read_exact_into(in_stream, header_view)
+                if hdr_len == 0:
+                    raise IntegrityError(
+                        "Encrypted stream truncated before final chunk "
+                        f"(expected chunk {chunk_index})."
+                    )
+                if hdr_len < header_size:
+                    raise IntegrityError(f"Truncated chunk header at chunk {chunk_index}.")
+
+                pt_len, flags = _CHUNK_HEADER_STRUCT.unpack_from(header_buf, 0)
+                if flags not in (CHUNK_FLAG_INTERMEDIATE, CHUNK_FLAG_FINAL):
+                    raise IntegrityError(
+                        f"Invalid chunk flags 0x{flags:02x} at chunk {chunk_index}."
+                    )
+                if pt_len > limit:
+                    raise IntegrityError(
+                        f"Chunk {chunk_index} length {pt_len} exceeds max chunk size {limit}."
+                    )
+
+                expected_ct_len = pt_len + GCM_TAG_SIZE
+                if len(ct_buf) < expected_ct_len:
+                    ct_view.release()
+                    ct_buf = bytearray(expected_ct_len)
+                    ct_view = memoryview(ct_buf)
+                ct_read = read_exact_into(in_stream, ct_view[:expected_ct_len])
+                if ct_read < expected_ct_len:
+                    raise IntegrityError(
+                        f"Encrypted stream truncated inside chunk {chunk_index} "
+                        f"(expected {expected_ct_len} bytes, got {ct_read})."
+                    )
+
+                if len(pt_buf) < pt_len:
+                    pt_view.release()
+                    _zeroize_buffer(pt_buf)
+                    pt_buf = bytearray(pt_len)
+                    pt_view = memoryview(pt_buf)
+
+                needed_frame = header_size + expected_ct_len
+                if len(frame_buf) < needed_frame:
+                    frame_view.release()
+                    frame_buf = bytearray(needed_frame)
+                    frame_view = memoryview(frame_buf)
+
+                is_final = flags == CHUNK_FLAG_FINAL
+                _NONCE_LOW_STRUCT.pack_into(old_nonce_buf, 4, old_base_low ^ chunk_index)
+                _CHUNK_AAD_TAIL_STRUCT.pack_into(
+                    old_aad_buf, old_aad_offset, chunk_index, flags, pt_len
+                )
+                try:
+                    old_aesgcm.decrypt_into(
+                        old_nonce_buf,
+                        ct_view[:expected_ct_len],
+                        old_aad_buf,
+                        pt_view[:pt_len],
+                    )
+                except InvalidTag as exc:
+                    raise IntegrityError(
+                        f"Authentication tag mismatch at chunk {chunk_index}. "
+                        "File data may be corrupted, tampered, or reordered."
+                    ) from exc
+
+                self._write_chunk_into(
+                    out_stream,
+                    new_aesgcm,
+                    new_nonce_buf,
+                    new_base_low,
+                    new_aad_buf,
+                    new_aad_offset,
+                    frame_buf,
+                    frame_view,
+                    chunk_index,
+                    pt_view[:pt_len],
+                    is_final=is_final,
+                )
+                total_plaintext += pt_len
+                chunk_index += 1
+
+                if is_final:
+                    trailing = in_stream.read(1)
+                    if trailing:
+                        raise IntegrityError(
+                            "Unexpected trailing bytes found after final authenticated chunk."
+                        )
+                    break
+
+            return CipherStats(chunk_count=chunk_index, total_plaintext_bytes=total_plaintext)
+        finally:
+            header_view.release()
+            ct_view.release()
+            pt_view.release()
+            frame_view.release()
+            _zeroize_buffer(pt_buf)
+
     @staticmethod
     def _write_chunk_into(
         out_stream: BinaryIO,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
+import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,6 +23,7 @@ from privvault.path_safety import (
     assert_within_vault,
     atomic_target,
     normalize_relative_path,
+    secure_unlink_file,
     unlink_file_safe,
     validate_safe_filename,
     validate_safe_relative_path,
@@ -28,6 +32,7 @@ from privvault.secret import SecretBytes
 from privvault.strategies.cipher import (
     MAX_CHUNK_SIZE,
     NONCE_SIZE,
+    Aes256GcmChunkCipher,
     CipherStrategy,
     read_exact,
 )
@@ -70,6 +75,8 @@ class FileMetadata:
 
     name: str
     rel_path: str
+    mode: int | None = None
+    mtime_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +165,23 @@ def _decrypt_and_validate_metadata(
         rel_path = parsed["rel_path"]
         if not isinstance(name, str) or not isinstance(rel_path, str):
             raise ValueError("Metadata 'name' and 'rel_path' must be strings.")
+
+        raw_mode = parsed.get("mode")
+        mode: int | None = None
+        if raw_mode is not None:
+            if isinstance(raw_mode, bool) or not isinstance(raw_mode, int):
+                raise ValueError("Metadata 'mode' must be an integer.")
+            if raw_mode < 0 or raw_mode > 0o7777:
+                raise ValueError("Metadata 'mode' out of valid POSIX mode range.")
+            # Strip setuid/setgid/sticky bits so untrusted vaults can never restore SUID binaries.
+            mode = raw_mode & 0o777
+
+        raw_mtime = parsed.get("mtime_ns")
+        mtime_ns: int | None = None
+        if raw_mtime is not None:
+            if isinstance(raw_mtime, bool) or not isinstance(raw_mtime, int) or raw_mtime < 0:
+                raise ValueError("Metadata 'mtime_ns' must be a non-negative integer.")
+            mtime_ns = raw_mtime
     except Exception as exc:
         raise FormatError("Malformed decrypted file metadata JSON.") from exc
 
@@ -183,7 +207,52 @@ def _decrypt_and_validate_metadata(
                 f"(expected directory '{rel_parent.as_posix()}')."
             )
 
-    return FileMetadata(name=safe_name, rel_path=normalized_rel_path)
+    return FileMetadata(name=safe_name, rel_path=normalized_rel_path, mode=mode, mtime_ns=mtime_ns)
+
+
+def _encode_metadata_json(meta: FileMetadata) -> bytes:
+    """Serialize `FileMetadata` into canonical UTF-8 JSON bytes."""
+    payload: dict[str, object] = {"name": meta.name, "rel_path": meta.rel_path}
+    if meta.mode is not None:
+        payload["mode"] = meta.mode & 0o777
+    if meta.mtime_ns is not None:
+        payload["mtime_ns"] = meta.mtime_ns
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _restore_file_attributes(target_path: Path, meta: FileMetadata) -> None:
+    """Best-effort restore safe POSIX mode bits (`0o777` only) and `mtime_ns`."""
+    if meta.mode is not None and os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(target_path, meta.mode & 0o777)
+    if meta.mtime_ns is not None:
+        with contextlib.suppress(OSError):
+            os.utime(target_path, ns=(meta.mtime_ns, meta.mtime_ns))
+
+
+def peek_encrypted_file_metadata(
+    enc_path: Path,
+    vault_root: Path,
+    dek: SecretBytes,
+    *,
+    root_resolved: Path | None = None,
+) -> FileMetadata | None:
+    """Authenticate and return only the header metadata of a `.pvf` file, or None if invalid."""
+    try:
+        resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+        assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+        with enc_path.open("rb") as f_in:
+            header = read_file_header(f_in)
+            with derive_file_subkey(dek, header.file_salt) as subkey:
+                return _decrypt_and_validate_metadata(
+                    header,
+                    subkey,
+                    vault_root,
+                    enc_path=enc_path,
+                    root_resolved=resolved_root,
+                )
+    except Exception:
+        return None
 
 
 def encrypt_file_in_place(
@@ -194,6 +263,7 @@ def encrypt_file_in_place(
     naming: NamingStrategy,
     *,
     root_resolved: Path | None = None,
+    shred: bool = False,
 ) -> FileOpResult:
     """Encrypt a single regular file in-place using crash-safe atomic temp replacement."""
     resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
@@ -201,15 +271,19 @@ def encrypt_file_in_place(
     rel_path = normalize_relative_path(file_resolved.relative_to(resolved_root).as_posix())
     original_name = validate_safe_filename(file_path.name)
 
+    st = file_path.stat()
+    meta = FileMetadata(
+        name=original_name,
+        rel_path=rel_path,
+        mode=stat.S_IMODE(st.st_mode) & 0o777,
+        mtime_ns=st.st_mtime_ns,
+    )
+
     file_salt = os.urandom(SALT_SIZE)
     meta_nonce = os.urandom(NONCE_SIZE)
     base_nonce = os.urandom(NONCE_SIZE)
 
-    meta_json = json.dumps(
-        {"name": original_name, "rel_path": rel_path},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    meta_json = _encode_metadata_json(meta)
 
     # AES-256-GCM ciphertext length is always plaintext length + 16-byte tag.
     enc_meta_len = len(meta_json) + 16
@@ -252,7 +326,7 @@ def encrypt_file_in_place(
             f_out.write(enc_meta)
             stats = cipher.encrypt_stream(f_in, f_out, subkey.expose(), header_hash, base_nonce)
 
-    unlink_file_safe(file_path)
+    secure_unlink_file(file_path, shred=shred)
     return FileOpResult(
         source_path=file_path,
         target_path=target_path,
@@ -315,6 +389,7 @@ def decrypt_file_in_place(
 
     if not same_path:
         unlink_file_safe(enc_path)
+    _restore_file_attributes(target_path, meta)
     return FileOpResult(
         source_path=enc_path,
         target_path=target_path,
@@ -357,6 +432,104 @@ def verify_encrypted_file(
     return FileOpResult(
         source_path=enc_path,
         target_path=enc_path.parent / meta.name,
+        chunk_count=stats.chunk_count,
+        plaintext_bytes=stats.total_plaintext_bytes,
+    )
+
+
+def rekey_encrypted_file(
+    enc_path: Path,
+    vault_root: Path,
+    old_dek: SecretBytes,
+    new_dek: SecretBytes,
+    cipher: CipherStrategy,
+    *,
+    root_resolved: Path | None = None,
+) -> FileOpResult:
+    """Atomically re-encrypt a `.pvf` file under `new_dek` without writing plaintext to disk."""
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+
+    f_in = enc_path.open("rb")
+    try:
+        old_header = read_file_header(f_in)
+        new_file_salt = os.urandom(SALT_SIZE)
+        new_meta_nonce = os.urandom(NONCE_SIZE)
+        new_base_nonce = os.urandom(NONCE_SIZE)
+
+        with (
+            derive_file_subkey(old_dek, old_header.file_salt) as old_subkey,
+            derive_file_subkey(new_dek, new_file_salt) as new_subkey,
+        ):
+            meta = _decrypt_and_validate_metadata(
+                old_header,
+                old_subkey,
+                vault_root,
+                enc_path=enc_path,
+                root_resolved=resolved_root,
+            )
+            meta_json = _encode_metadata_json(meta)
+            enc_meta_len = len(meta_json) + 16
+            if enc_meta_len > MAX_ENC_META_SIZE:
+                raise FormatError(
+                    f"Encrypted file metadata length {enc_meta_len} exceeds maximum allowed "
+                    f"size ({MAX_ENC_META_SIZE} bytes)."
+                )
+            new_fixed_header = _FILE_HEADER_STRUCT.pack(
+                PVF_MAGIC,
+                PVF_VERSION,
+                new_file_salt,
+                new_meta_nonce,
+                new_base_nonce,
+                old_header.chunk_size,
+                enc_meta_len,
+            )
+            new_enc_meta = AESGCM(new_subkey.expose()).encrypt(
+                new_meta_nonce, meta_json, _meta_aad(new_fixed_header)
+            )
+            new_header_hash = hashlib.sha256(new_fixed_header + new_enc_meta).digest()
+
+            with atomic_target(enc_path, allow_overwrite=True) as f_out:
+                f_out.write(new_fixed_header)
+                f_out.write(new_enc_meta)
+                if isinstance(cipher, Aes256GcmChunkCipher):
+                    stats = cipher.rekey_stream(
+                        f_in,
+                        f_out,
+                        old_subkey.expose(),
+                        old_header.header_hash,
+                        old_header.base_nonce,
+                        new_subkey.expose(),
+                        new_header_hash,
+                        new_base_nonce,
+                        max_chunk_size=old_header.chunk_size,
+                    )
+                else:
+                    buf = io.BytesIO()
+                    cipher.decrypt_stream(
+                        f_in,
+                        buf,
+                        old_subkey.expose(),
+                        old_header.header_hash,
+                        old_header.base_nonce,
+                        max_chunk_size=old_header.chunk_size,
+                    )
+                    buf.seek(0)
+                    stats = cipher.encrypt_stream(
+                        buf,
+                        f_out,
+                        new_subkey.expose(),
+                        new_header_hash,
+                        new_base_nonce,
+                    )
+                # Close read handle before atomic_target replaces enc_path (required on Windows).
+                f_in.close()
+    finally:
+        f_in.close()
+
+    return FileOpResult(
+        source_path=enc_path,
+        target_path=enc_path,
         chunk_count=stats.chunk_count,
         plaintext_bytes=stats.total_plaintext_bytes,
     )
