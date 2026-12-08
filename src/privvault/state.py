@@ -33,6 +33,8 @@ from privvault.file_format import (
     FileOpResult,
     decrypt_file_in_place,
     encrypt_file_in_place,
+    peek_encrypted_file_metadata,
+    rekey_encrypted_file,
     verify_encrypted_file,
 )
 from privvault.manifest import (
@@ -50,8 +52,11 @@ from privvault.manifest import (
 )
 from privvault.path_safety import (
     ENCRYPTED_SUFFIX,
+    assert_safe_vault_target,
     fsync_dir_safe,
+    secure_unlink_file,
     unlink_file_safe,
+    vault_lock,
     walk_vault_regular_files,
 )
 from privvault.recovery import generate_recovery_key
@@ -145,6 +150,15 @@ class RecoveryRotationResult:
     recovery_key: str
 
 
+@dataclass(frozen=True, slots=True)
+class RekeyResult:
+    """Result of rotating the Master DEK, password, recovery key, and re-encrypting files."""
+
+    vault: LockedVault | UnlockedVault
+    recovery_key: str
+    summary: OperationSummary
+
+
 def _unwrap_dek(manifest: VaultManifest, credential: Credential) -> SecretBytes:
     if isinstance(credential, PasswordCredential):
         return unwrap_dek_with_password(manifest, credential.password)
@@ -220,6 +234,7 @@ def _encrypt_remaining_files(
     cleanup_temps: bool = True,
     on_progress: ProgressCallback | None = None,
     precollected_files: list[Path] | None = None,
+    shred: bool = False,
 ) -> OperationSummary:
     t0 = started_at if started_at is not None else time.perf_counter()
     root_resolved = root.resolve()
@@ -228,17 +243,54 @@ def _encrypt_remaining_files(
         if precollected_files is not None
         else list(walk_vault_regular_files(root, cleanup_temps=cleanup_temps))
     )
-    to_encrypt: list[Path] = []
+    existing_enc_by_dir: dict[Path, list[Path]] = {}
+    plaintext_candidates: list[Path] = []
     skipped = 0
     for fpath in all_files:
         if naming.is_encrypted_name(fpath.name):
+            existing_enc_by_dir.setdefault(fpath.parent, []).append(fpath)
             skipped += 1
         else:
+            plaintext_candidates.append(fpath)
+
+    # Crash-resume deduplication: if a prior run placed a `.pvf` file and crashed before
+    # unlinking the plaintext source, verify the existing `.pvf` and unlink the leftover
+    # plaintext instead of creating a duplicate `.pvf` with the same original filename.
+    to_encrypt: list[Path] = []
+    if existing_enc_by_dir:
+        meta_index: dict[Path, dict[str, Path]] = {}
+        for parent, enc_files in existing_enc_by_dir.items():
+            by_name: dict[str, Path] = {}
+            for enc_path in enc_files:
+                meta = peek_encrypted_file_metadata(
+                    enc_path, root, dek, root_resolved=root_resolved
+                )
+                if meta is not None:
+                    by_name[meta.name] = enc_path
+            meta_index[parent] = by_name
+
+        for fpath in plaintext_candidates:
+            sibling_enc = meta_index.get(fpath.parent, {}).get(fpath.name)
+            if sibling_enc is not None:
+                try:
+                    verify_encrypted_file(
+                        sibling_enc, root, dek, cipher, root_resolved=root_resolved
+                    )
+                except Exception:
+                    to_encrypt.append(fpath)
+                else:
+                    secure_unlink_file(fpath, shred=shred, missing_ok=True)
+                    skipped += 1
+                    continue
             to_encrypt.append(fpath)
+    else:
+        to_encrypt = plaintext_candidates
 
     results = _run_with_progress(
         executor,
-        lambda p: encrypt_file_in_place(p, root, dek, cipher, naming, root_resolved=root_resolved),
+        lambda p: encrypt_file_in_place(
+            p, root, dek, cipher, naming, root_resolved=root_resolved, shred=shred
+        ),
         to_encrypt,
         on_progress,
     )
@@ -262,6 +314,8 @@ class UninitializedDir:
         recovery_kdf: HkdfRecoveryStrategy | None = None,
         executor: ExecutionStrategy | None = None,
         on_progress: ProgressCallback | None = None,
+        shred: bool = False,
+        force: bool = False,
     ) -> InitLockResult:
         """Initialize `.privvault.meta`, encrypt all files in-place, and transition to LockedVault.
 
@@ -269,6 +323,7 @@ class UninitializedDir:
         interrupted run can be safely resumed as an `UnlockedVault`, then atomically flips
         `.privvault.meta` to `state="locked"` once all files are encrypted.
         """
+        assert_safe_vault_target(self.root, force=force)
         if manifest_path(self.root).exists():
             raise InvalidStateTransitionError(
                 f"Directory already contains a vault manifest: {self.root}"
@@ -279,47 +334,49 @@ class UninitializedDir:
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
 
-        # Single-pass scan & stale temp cleanup; reject pre-existing `.pvf` files before writing
-        # `.privvault.meta` so they are never silently skipped and later fail verify/decrypt.
-        all_files = list(walk_vault_regular_files(self.root, cleanup_temps=True))
-        existing_pvf = [p for p in all_files if naming.is_encrypted_name(p.name)]
-        if existing_pvf:
-            sample = existing_pvf[0].name
-            raise FormatError(
-                f"Uninitialized directory already contains {len(existing_pvf)} "
-                f"'{ENCRYPTED_SUFFIX}' file(s) (e.g. '{sample}'). "
-                "Remove or rename them before initializing a new vault."
-            )
-
-        with generate_dek() as dek:
-            recovery_raw, recovery_key = generate_recovery_key()
-            with recovery_raw:
-                initial_manifest = create_manifest(
-                    dek=dek,
-                    password=password,
-                    recovery_raw=recovery_raw,
-                    state="unlocked",
-                    naming_mode=naming.mode,
-                    chunk_size=cipher.chunk_size,
-                    password_kdf=kdf_strategy,
-                    recovery_kdf=recovery_kdf,
+        with vault_lock(self.root):
+            # Single-pass scan & stale temp cleanup; reject pre-existing `.pvf` files before
+            # writing `.privvault.meta` so they are never silently skipped and later fail verify.
+            all_files = list(walk_vault_regular_files(self.root, cleanup_temps=True))
+            existing_pvf = [p for p in all_files if naming.is_encrypted_name(p.name)]
+            if existing_pvf:
+                sample = existing_pvf[0].name
+                raise FormatError(
+                    f"Uninitialized directory already contains {len(existing_pvf)} "
+                    f"'{ENCRYPTED_SUFFIX}' file(s) (e.g. '{sample}'). "
+                    "Remove or rename them before initializing a new vault."
                 )
 
-            write_manifest_atomic(self.root, initial_manifest)
-            summary = _encrypt_remaining_files(
-                self.root,
-                initial_manifest,
-                dek,
-                cipher=cipher,
-                naming=naming,
-                executor=exec_strat,
-                started_at=started_at,
-                cleanup_temps=False,
-                on_progress=on_progress,
-                precollected_files=all_files,
-            )
-            locked_manifest = with_state(initial_manifest, "locked", dek)
-            write_manifest_atomic(self.root, locked_manifest)
+            with generate_dek() as dek:
+                recovery_raw, recovery_key = generate_recovery_key()
+                with recovery_raw:
+                    initial_manifest = create_manifest(
+                        dek=dek,
+                        password=password,
+                        recovery_raw=recovery_raw,
+                        state="unlocked",
+                        naming_mode=naming.mode,
+                        chunk_size=cipher.chunk_size,
+                        password_kdf=kdf_strategy,
+                        recovery_kdf=recovery_kdf,
+                    )
+
+                write_manifest_atomic(self.root, initial_manifest)
+                summary = _encrypt_remaining_files(
+                    self.root,
+                    initial_manifest,
+                    dek,
+                    cipher=cipher,
+                    naming=naming,
+                    executor=exec_strat,
+                    started_at=started_at,
+                    cleanup_temps=False,
+                    on_progress=on_progress,
+                    precollected_files=all_files,
+                    shred=shred,
+                )
+                locked_manifest = with_state(initial_manifest, "locked", dek)
+                write_manifest_atomic(self.root, locked_manifest)
 
         return InitLockResult(
             vault=LockedVault(root=self.root, manifest=locked_manifest),
@@ -474,42 +531,60 @@ class AuthenticatedLockedVault(_AuthenticatedVaultBase):
         started_at = time.perf_counter()
         root_resolved = self._root.resolve()
 
-        all_files = list(walk_vault_regular_files(self._root, cleanup_temps=True))
-        to_decrypt: list[Path] = []
-        skipped = 0
-        for fpath in all_files:
-            if naming.is_encrypted_name(fpath.name):
-                to_decrypt.append(fpath)
-            else:
-                skipped += 1
+        with vault_lock(self._root):
+            all_files = list(walk_vault_regular_files(self._root, cleanup_temps=True))
+            to_decrypt: list[Path] = []
+            skipped = 0
+            for fpath in all_files:
+                if naming.is_encrypted_name(fpath.name):
+                    to_decrypt.append(fpath)
+                else:
+                    skipped += 1
 
-        results = _run_with_progress(
-            exec_strat,
-            lambda p: decrypt_file_in_place(
-                p, self._root, self._dek, cipher, naming, root_resolved=root_resolved
-            ),
-            to_decrypt,
-            on_progress,
-        )
-        _fsync_touched_dirs(results)
-        summary = _summarize(
-            self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
-        )
+            # Pre-flight cross-platform case-insensitive collision check before mutating disk.
+            seen_targets: dict[tuple[Path, str], str] = {}
+            for enc_path in to_decrypt:
+                meta = peek_encrypted_file_metadata(
+                    enc_path, self._root, self._dek, root_resolved=root_resolved
+                )
+                if meta is not None:
+                    restored = naming.resolve_decrypted_name(enc_path.name, meta.name)
+                    key = (enc_path.parent, restored.casefold())
+                    prev = seen_targets.get(key)
+                    if prev is not None:
+                        raise FileExistsError(
+                            f"Case-insensitive filename collision detected in '{enc_path.parent}': "
+                            f"{prev!r} vs {restored!r}. Decrypt aborted before modifying files."
+                        )
+                    seen_targets[key] = restored
 
-        if remove_meta:
-            unlink_file_safe(manifest_path(self._root), missing_ok=True)
-            fsync_dir_safe(self._root)
+            results = _run_with_progress(
+                exec_strat,
+                lambda p: decrypt_file_in_place(
+                    p, self._root, self._dek, cipher, naming, root_resolved=root_resolved
+                ),
+                to_decrypt,
+                on_progress,
+            )
+            _fsync_touched_dirs(results)
+            summary = _summarize(
+                self._manifest.vault_id, results, skipped, time.perf_counter() - started_at
+            )
+
+            if remove_meta:
+                unlink_file_safe(manifest_path(self._root), missing_ok=True)
+                fsync_dir_safe(self._root)
+                self.close()
+                return UnlockResult(vault=UninitializedDir(root=self._root), summary=summary)
+
+            unlocked_manifest = with_state(self._manifest, "unlocked", self._dek)
+            write_manifest_atomic(self._root, unlocked_manifest)
+            self._manifest = unlocked_manifest
             self.close()
-            return UnlockResult(vault=UninitializedDir(root=self._root), summary=summary)
-
-        unlocked_manifest = with_state(self._manifest, "unlocked", self._dek)
-        write_manifest_atomic(self._root, unlocked_manifest)
-        self._manifest = unlocked_manifest
-        self.close()
-        return UnlockResult(
-            vault=UnlockedVault(root=self._root, manifest=unlocked_manifest),
-            summary=summary,
-        )
+            return UnlockResult(
+                vault=UnlockedVault(root=self._root, manifest=unlocked_manifest),
+                summary=summary,
+            )
 
     def verify_all(
         self,
@@ -555,15 +630,84 @@ class AuthenticatedLockedVault(_AuthenticatedVaultBase):
     ) -> LockedVault:
         """Rewrap Key Slot 1 with `new_password` in-place without re-encrypting any files."""
         self._require_active("rotate_password")
-        updated = with_rotated_password(
-            self._manifest,
-            self._dek,
-            new_password,
-            password_kdf=kdf_strategy,
-        )
-        write_manifest_atomic(self._root, updated)
-        self._manifest = updated
+        with vault_lock(self._root):
+            updated = with_rotated_password(
+                self._manifest,
+                self._dek,
+                new_password,
+                password_kdf=kdf_strategy,
+            )
+            write_manifest_atomic(self._root, updated)
+            self._manifest = updated
         return LockedVault(root=self._root, manifest=updated)
+
+    def rekey_password(
+        self,
+        new_password: str,
+        *,
+        kdf_strategy: Argon2idStrategy | None = None,
+        recovery_kdf: HkdfRecoveryStrategy | None = None,
+        executor: ExecutionStrategy | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> RekeyResult:
+        """Rotate Master DEK, password, and recovery key, re-encrypting all `.pvf` files in-place.
+
+        Streams each `.pvf` file directly from the old DEK to a brand-new 256-bit DEK
+        in RAM without writing plaintext to disk, revoking any previously exfiltrated DEK.
+        """
+        self._require_active("rekey_password")
+        naming = naming_strategy_from_mode(self._manifest.naming_mode)
+        cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
+        exec_strat = executor or ParallelThreadExecutor()
+        started_at = time.perf_counter()
+        root_resolved = self._root.resolve()
+
+        with vault_lock(self._root):
+            all_files = list(walk_vault_regular_files(self._root, cleanup_temps=True))
+            to_rekey = [p for p in all_files if naming.is_encrypted_name(p.name)]
+            skipped = len(all_files) - len(to_rekey)
+
+            with generate_dek() as new_dek:
+                recovery_raw, new_recovery_key = generate_recovery_key()
+                with recovery_raw:
+                    new_manifest = create_manifest(
+                        dek=new_dek,
+                        password=new_password,
+                        recovery_raw=recovery_raw,
+                        state="locked",
+                        naming_mode=self._manifest.naming_mode,
+                        chunk_size=self._manifest.chunk_size,
+                        password_kdf=kdf_strategy,
+                        recovery_kdf=recovery_kdf,
+                        vault_id=self._manifest.vault_id,
+                    )
+
+                results = _run_with_progress(
+                    exec_strat,
+                    lambda p: rekey_encrypted_file(
+                        p,
+                        self._root,
+                        self._dek,
+                        new_dek,
+                        cipher,
+                        root_resolved=root_resolved,
+                    ),
+                    to_rekey,
+                    on_progress,
+                )
+                _fsync_touched_dirs(results)
+                write_manifest_atomic(self._root, new_manifest)
+                self._manifest = new_manifest
+                self.close()
+
+            summary = _summarize(
+                new_manifest.vault_id, results, skipped, time.perf_counter() - started_at
+            )
+            return RekeyResult(
+                vault=LockedVault(root=self._root, manifest=new_manifest),
+                recovery_key=new_recovery_key,
+                summary=summary,
+            )
 
     def rotate_recovery_key(
         self,
@@ -650,29 +794,34 @@ class AuthenticatedUnlockedVault(_AuthenticatedVaultBase):
         *,
         executor: ExecutionStrategy | None = None,
         on_progress: ProgressCallback | None = None,
+        shred: bool = False,
+        force: bool = False,
     ) -> LockResult:
         """Encrypt all plaintext files in-place (skipping already-encrypted `.pvf` files)."""
         self._require_active("encrypt_in_place")
+        assert_safe_vault_target(self._root, force=force)
         naming = naming_strategy_from_mode(self._manifest.naming_mode)
         cipher = Aes256GcmChunkCipher(chunk_size=self._manifest.chunk_size)
         exec_strat = executor or ParallelThreadExecutor()
         started_at = time.perf_counter()
 
-        summary = _encrypt_remaining_files(
-            self._root,
-            self._manifest,
-            self._dek,
-            cipher=cipher,
-            naming=naming,
-            executor=exec_strat,
-            started_at=started_at,
-            cleanup_temps=True,
-            on_progress=on_progress,
-        )
-        locked_manifest = with_state(self._manifest, "locked", self._dek)
-        write_manifest_atomic(self._root, locked_manifest)
-        self._manifest = locked_manifest
-        self.close()
+        with vault_lock(self._root):
+            summary = _encrypt_remaining_files(
+                self._root,
+                self._manifest,
+                self._dek,
+                cipher=cipher,
+                naming=naming,
+                executor=exec_strat,
+                started_at=started_at,
+                cleanup_temps=True,
+                on_progress=on_progress,
+                shred=shred,
+            )
+            locked_manifest = with_state(self._manifest, "locked", self._dek)
+            write_manifest_atomic(self._root, locked_manifest)
+            self._manifest = locked_manifest
+            self.close()
         return LockResult(
             vault=LockedVault(root=self._root, manifest=locked_manifest),
             summary=summary,
@@ -686,15 +835,53 @@ class AuthenticatedUnlockedVault(_AuthenticatedVaultBase):
     ) -> UnlockedVault:
         """Rewrap Key Slot 1 with `new_password` in-place."""
         self._require_active("rotate_password")
-        updated = with_rotated_password(
-            self._manifest,
-            self._dek,
-            new_password,
-            password_kdf=kdf_strategy,
-        )
-        write_manifest_atomic(self._root, updated)
-        self._manifest = updated
+        with vault_lock(self._root):
+            updated = with_rotated_password(
+                self._manifest,
+                self._dek,
+                new_password,
+                password_kdf=kdf_strategy,
+            )
+            write_manifest_atomic(self._root, updated)
+            self._manifest = updated
         return UnlockedVault(root=self._root, manifest=updated)
+
+    def rekey_password(
+        self,
+        new_password: str,
+        *,
+        kdf_strategy: Argon2idStrategy | None = None,
+        recovery_kdf: HkdfRecoveryStrategy | None = None,
+        executor: ExecutionStrategy | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> RekeyResult:
+        """Rotate Master DEK, password, and recovery key on an unlocked vault."""
+        self._require_active("rekey_password")
+        started_at = time.perf_counter()
+        with vault_lock(self._root):
+            with generate_dek() as new_dek:
+                recovery_raw, new_recovery_key = generate_recovery_key()
+                with recovery_raw:
+                    new_manifest = create_manifest(
+                        dek=new_dek,
+                        password=new_password,
+                        recovery_raw=recovery_raw,
+                        state="unlocked",
+                        naming_mode=self._manifest.naming_mode,
+                        chunk_size=self._manifest.chunk_size,
+                        password_kdf=kdf_strategy,
+                        recovery_kdf=recovery_kdf,
+                        vault_id=self._manifest.vault_id,
+                    )
+                write_manifest_atomic(self._root, new_manifest)
+                self._manifest = new_manifest
+                self.close()
+            summary = _summarize(new_manifest.vault_id, [], 0, time.perf_counter() - started_at)
+            return RekeyResult(
+                vault=UnlockedVault(root=self._root, manifest=new_manifest),
+                recovery_key=new_recovery_key,
+                summary=summary,
+            )
 
     def rotate_recovery_key(
         self,

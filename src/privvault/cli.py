@@ -14,7 +14,12 @@ from pathlib import Path
 
 from privvault import __version__
 from privvault.errors import InvalidStateTransitionError, PathSafetyError, PrivVaultError
-from privvault.path_safety import atomic_write_bytes
+from privvault.path_safety import (
+    assert_safe_vault_target,
+    atomic_write_bytes,
+    detect_cloud_sync_hazards,
+    detect_cow_filesystem,
+)
 from privvault.recovery import format_recovery_sheet
 from privvault.state import (
     Credential,
@@ -240,14 +245,45 @@ def _format_duration(seconds: float) -> str:
     return f"{int(hours)}h {int(minutes):02d}m {rem:04.1f}s"
 
 
+def _guard_cloud_sync(folder: Path, *, force: bool) -> None:
+    if force:
+        return
+    hazards = detect_cloud_sync_hazards(folder)
+    if hazards:
+        joined = " ".join(hazards)
+        raise PathSafetyError(
+            f"{joined} Pause cloud synchronization before mutating this vault, "
+            "or pass --force to proceed."
+        )
+
+
+def _warn_shred_on_cow(folder: Path, *, quiet: bool) -> None:
+    if quiet:
+        return
+    cow_fs = detect_cow_filesystem(folder)
+    if cow_fs is not None:
+        print(
+            f"Warning: --shred cannot guarantee physical erasure on Copy-on-Write filesystem "
+            f"({cow_fs}) or SSDs with wear leveling; use Full Disk Encryption for physical safety.",
+            file=sys.stderr,
+        )
+
+
 def _cmd_encrypt(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
+    force = getattr(args, "force", False)
+    shred = getattr(args, "shred", False)
     state = inspect_vault(folder)
     executor = _build_executor(args)
     quiet = getattr(args, "quiet", False)
 
     if isinstance(state, LockedVault):
         state.encrypt_in_place()
+
+    assert_safe_vault_target(folder, force=force)
+    _guard_cloud_sync(folder, force=force)
+    if shred:
+        _warn_shred_on_cow(folder, quiet=quiet)
 
     if isinstance(state, UninitializedDir):
         if args.password is not None and getattr(args, "password_stdin", False):
@@ -274,6 +310,8 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
                 naming_strategy=naming,
                 executor=executor,
                 on_progress=on_progress,
+                shred=shred,
+                force=force,
             )
         finally:
             finish_progress()
@@ -323,7 +361,12 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
     on_progress, finish_progress = _build_progress_callback("Encrypting", quiet=quiet)
     try:
         with state.authenticate(credential) as auth:
-            lock_result = auth.encrypt_in_place(executor=executor, on_progress=on_progress)
+            lock_result = auth.encrypt_in_place(
+                executor=executor,
+                on_progress=on_progress,
+                shred=shred,
+                force=force,
+            )
     finally:
         finish_progress()
 
@@ -341,10 +384,12 @@ def _cmd_encrypt(args: argparse.Namespace) -> int:
 
 def _cmd_decrypt(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
+    force = getattr(args, "force", False)
     state = inspect_vault(folder)
     if not isinstance(state, LockedVault):
         state.decrypt_in_place()
 
+    _guard_cloud_sync(folder, force=force)
     credential = _resolve_credential(args)
     executor = _build_executor(args)
     quiet = getattr(args, "quiet", False)
@@ -403,9 +448,18 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_passwd(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
+    force = getattr(args, "force", False)
+    rekey = getattr(args, "rekey", False)
+    recovery_out = getattr(args, "recovery_out", None)
     state = inspect_vault(folder)
     if isinstance(state, UninitializedDir):
         state.rotate_password()
+
+    _guard_cloud_sync(folder, force=force)
+    if recovery_out and not rekey:
+        raise ValueError("--recovery-out on 'passwd' requires --rekey.")
+    if recovery_out:
+        _validate_recovery_out_path(Path(recovery_out), folder)
 
     quiet = getattr(args, "quiet", False)
     credential = _resolve_credential(args, prompt_text="Enter current vault password: ")
@@ -415,12 +469,47 @@ def _cmd_passwd(args: argparse.Namespace) -> int:
             env_var="PRIVVAULT_NEW_PASSWORD",
             label="new vault password",
         )
+        if rekey:
+            executor = _build_executor(args)
+            if not quiet:
+                print(
+                    f"Rekeying vault '{folder}' with a new Master DEK (executor={executor.name})..."
+                )
+            on_progress, finish_progress = _build_progress_callback("Rekeying", quiet=quiet)
+            try:
+                rekey_res = auth.rekey_password(
+                    new_password,
+                    executor=executor,
+                    on_progress=on_progress,
+                )
+            finally:
+                finish_progress()
+            _print_recovery_key_banner(rekey_res.recovery_key, quiet=quiet)
+            if recovery_out:
+                _write_recovery_sheet(
+                    Path(recovery_out),
+                    folder,
+                    rekey_res.summary.vault_id,
+                    rekey_res.recovery_key,
+                    quiet=quiet,
+                )
+            if not quiet:
+                print(
+                    f"Rekeyed vault '{folder}' "
+                    f"(id={rekey_res.summary.vault_id[:12]}..., "
+                    f"rekeyed={rekey_res.summary.files_processed}, "
+                    f"state={rekey_res.vault.manifest.state}, "
+                    f"elapsed={_format_duration(rekey_res.summary.elapsed_seconds)})."
+                )
+            return 0
+
         updated = auth.rotate_password(new_password)
 
     if not quiet:
         print(
             f"Password updated for vault '{folder}' "
-            f"(id={updated.manifest.vault_id[:12]}..., state={updated.manifest.state})."
+            f"(id={updated.manifest.vault_id[:12]}..., state={updated.manifest.state}). "
+            "Note: only the password KEK was rotated (use --rekey to rotate the Master DEK)."
         )
     return 0
 
@@ -669,6 +758,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Save a printable failover recovery sheet to this external file path (new vaults only)."
         ),
     )
+    p_enc.add_argument(
+        "--shred",
+        action="store_true",
+        help=(
+            "Overwrite plaintext originals with a single zero pass + fsync before unlinking "
+            "(NIST SP 800-88 Clear; effective on HDDs/non-CoW filesystems)."
+        ),
+    )
+    p_enc.add_argument(
+        "--force",
+        action="store_true",
+        help="Override dangerous system-path and cloud-sync safety guardrails.",
+    )
     _add_credential_args(
         p_enc,
         use_recovery_help="Authenticate an unlocked vault using the failover recovery key.",
@@ -686,6 +788,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--remove-meta",
         action="store_true",
         help="Remove `.privvault.meta` after decrypting (returns folder to uninitialized state).",
+    )
+    p_dec.add_argument(
+        "--force",
+        action="store_true",
+        help="Override cloud-sync safety guardrails.",
     )
     _add_credential_args(
         p_dec,
@@ -712,7 +819,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # passwd
     p_pw = subparsers.add_parser(
-        "passwd", help="Rotate the vault password in-place without re-encrypting any files."
+        "passwd",
+        help="Rotate the vault password (or full Master DEK + re-encrypt files with --rekey).",
     )
     p_pw.add_argument("folder", help="Path to the vault folder.")
     _add_credential_args(
@@ -721,6 +829,24 @@ def build_parser() -> argparse.ArgumentParser:
         use_recovery_help="Authorize the password change using the failover recovery key.",
     )
     p_pw.add_argument("--new-password", help="New vault password (for non-interactive automation).")
+    p_pw.add_argument(
+        "--rekey",
+        action="store_true",
+        help=(
+            "Generate a new Master DEK and recovery key, and stream-re-encrypt all `.pvf` files "
+            "in-place (revokes any previously compromised DEK)."
+        ),
+    )
+    p_pw.add_argument(
+        "--recovery-out",
+        help="Save the new failover recovery sheet when using --rekey.",
+    )
+    p_pw.add_argument(
+        "--force",
+        action="store_true",
+        help="Override cloud-sync safety guardrails.",
+    )
+    _add_execution_args(p_pw)
     _add_quiet_arg(p_pw)
     p_pw.set_defaults(func=_cmd_passwd)
 
