@@ -46,7 +46,9 @@ class SecretBytes:
 
     def clone(self) -> SecretBytes:
         """Create an independent SecretBytes copy of this secret."""
-        return SecretBytes(self.expose())
+        if self._zeroized:
+            raise RuntimeError("Attempted to clone SecretBytes after zeroization.")
+        return SecretBytes(self._buf)
 
     def zeroize(self) -> None:
         """Overwrite every byte of the internal buffer with zeros."""
@@ -59,8 +61,11 @@ class SecretBytes:
         """Compare secret material in constant time."""
         if self._zeroized:
             raise RuntimeError("Attempted to compare SecretBytes after zeroization.")
-        other_bytes = other.expose() if isinstance(other, SecretBytes) else bytes(other)
-        return hmac.compare_digest(self._buf, other_bytes)
+        if isinstance(other, SecretBytes):
+            if other._zeroized:
+                raise RuntimeError("Attempted to compare SecretBytes after zeroization.")
+            return hmac.compare_digest(self._buf, other._buf)
+        return hmac.compare_digest(self._buf, other)
 
     def __len__(self) -> int:
         if self._zeroized:

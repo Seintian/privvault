@@ -116,6 +116,12 @@ def read_exact(stream: BinaryIO, n: int) -> bytes:
 _read_exact = read_exact
 
 
+def _zeroize_buffer(buf: bytearray) -> None:
+    """Overwrite every byte of a mutable buffer with zeros."""
+    if buf:
+        buf[:] = bytes(len(buf))
+
+
 def read_exact_into(stream: BinaryIO, target: memoryview) -> int:
     """Fill `target` up to `len(target)` bytes, returning total bytes read before EOF."""
     needed = len(target)
@@ -126,9 +132,12 @@ def read_exact_into(stream: BinaryIO, target: memoryview) -> int:
     if callable(readinto):
         while total < needed:
             n = readinto(target[total:])
-            if not n:
+            if n is None:
+                raise BlockingIOError("Non-blocking stream returned None from readinto().")
+            n_int = int(n)
+            if n_int == 0:
                 break
-            total += int(n)
+            total += n_int
         return total
 
     while total < needed:
@@ -234,6 +243,8 @@ class Aes256GcmChunkCipher:
             frame_view.release()
             cur_view.release()
             nxt_view.release()
+            _zeroize_buffer(in_buf_a)
+            _zeroize_buffer(in_buf_b)
 
     def decrypt_stream(
         self,
@@ -256,6 +267,8 @@ class Aes256GcmChunkCipher:
         aad_buf[:aad_tail_offset] = aad_prefix
 
         limit = max_chunk_size if max_chunk_size is not None else self._chunk_size
+        if limit <= 0 or limit > MAX_CHUNK_SIZE:
+            raise ValueError(f"max_chunk_size must be between 1 and {MAX_CHUNK_SIZE}.")
         header_buf = bytearray(_CHUNK_HEADER_STRUCT.size)
         header_view = memoryview(header_buf)
         ct_buf = bytearray()
@@ -301,6 +314,7 @@ class Aes256GcmChunkCipher:
 
                 if len(pt_buf) < pt_len:
                     pt_view.release()
+                    _zeroize_buffer(pt_buf)
                     pt_buf = bytearray(pt_len)
                     pt_view = memoryview(pt_buf)
 
@@ -341,6 +355,7 @@ class Aes256GcmChunkCipher:
             header_view.release()
             ct_view.release()
             pt_view.release()
+            _zeroize_buffer(pt_buf)
 
     @staticmethod
     def _write_chunk_into(
