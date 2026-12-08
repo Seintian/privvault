@@ -248,7 +248,9 @@ def test_crash_resume_with_leftover_temp_files_encrypt_and_decrypt(
     locked_state = inspect_vault(root)
     assert isinstance(locked_state, LockedVault)
     with locked_state.authenticate(PasswordCredential("CrashPass!1")) as auth_resume:
-        unlock_res = auth_resume.decrypt_in_place(executor=ParallelThreadExecutor(max_workers=4))
+        unlock_res = auth_resume.decrypt_in_place(
+            executor=ParallelThreadExecutor(max_workers=4), force=True
+        )
         assert unlock_res.summary.files_skipped == 2
         assert unlock_res.summary.files_processed == 3
 

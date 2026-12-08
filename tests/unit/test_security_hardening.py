@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from privvault.cli import main
+from privvault.cli import main, sanitize_terminal_text
 from privvault.errors import (
     AuthenticationError,
+    FormatError,
     IntegrityError,
     InvalidStateTransitionError,
     PathSafetyError,
@@ -22,13 +23,20 @@ from privvault.file_format import (
     peek_encrypted_file_metadata,
     read_file_header,
 )
-from privvault.manifest import manifest_path, read_manifest, unwrap_dek_with_password
+from privvault.manifest import (
+    manifest_backup_path,
+    manifest_path,
+    read_manifest,
+    restore_manifest_from_backup,
+    unwrap_dek_with_password,
+)
 from privvault.path_safety import (
     LOCK_FILENAME,
     assert_safe_vault_target,
     detect_cloud_sync_hazards,
     detect_cow_filesystem,
     normalize_relative_path,
+    open_no_follow,
     secure_unlink_file,
     validate_safe_filename,
     vault_lock,
@@ -508,3 +516,274 @@ def test_secure_unlink_file_shred_and_cli_shred_flag(
     assert "Copy-on-Write" in err
     assert main(["decrypt", str(vault), "--password", "Shred!1", "--quiet"]) == 0
     assert (vault / "data.txt").read_text(encoding="utf-8") == "confidential"
+
+
+# ---------------------------------------------------------------------------
+# L36, L57-L59, L102-L105: Tree Digest, Manifest Backup, Early Recovery Key,
+# O_NOFOLLOW, Tightened KDF Caps, ANSI Sanitization, & Depth Guard
+# ---------------------------------------------------------------------------
+
+
+def test_tree_digest_detects_silent_file_deletion_and_rollback(
+    tmp_path: Path,
+    fast_kdf: Argon2idStrategy,
+) -> None:
+    """Deleting a .pvf from a locked vault must fail verify_all and decrypt_in_place."""
+    vault = tmp_path / "tree_vault"
+    vault.mkdir()
+    (vault / "one.txt").write_text("one", encoding="utf-8")
+    (vault / "two.txt").write_text("two", encoding="utf-8")
+
+    init = UninitializedDir(vault).init_and_lock("Tree!1", kdf_strategy=fast_kdf)
+    assert init.vault.manifest.tree_digest is not None
+    pvfs = sorted(walk_vault_regular_files(vault))
+    assert len(pvfs) == 2
+
+    # Active adversary silently deletes one `.pvf` file
+    pvfs[0].unlink()
+
+    with (
+        init.vault.authenticate(PasswordCredential("Tree!1")) as auth,
+        pytest.raises(IntegrityError, match="tree digest mismatch"),
+    ):
+        auth.verify_all()
+
+    with (
+        init.vault.authenticate(PasswordCredential("Tree!1")) as auth,
+        pytest.raises(IntegrityError, match="tree digest mismatch"),
+    ):
+        auth.decrypt_in_place()
+
+
+def test_manifest_backup_restore_and_remove_meta_cleanup(
+    tmp_path: Path,
+    fast_kdf: Argon2idStrategy,
+) -> None:
+    vault = tmp_path / "bak_vault"
+    vault.mkdir()
+    (vault / "doc.txt").write_text("keep", encoding="utf-8")
+
+    init = UninitializedDir(vault).init_and_lock("Bak!1", kdf_strategy=fast_kdf)
+    bak = manifest_backup_path(vault)
+    assert bak.is_file()
+
+    # Corrupt primary manifest -> read_manifest hints about backup
+    manifest_path(vault).write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(FormatError, match=r"backup manifest exists"):
+        read_manifest(vault)
+
+    # Restore from backup -> decrypt with remove_meta cleans both primary and backup
+    restored = restore_manifest_from_backup(vault)
+    assert restored.vault_id == init.vault.manifest.vault_id
+    locked = inspect_vault(vault)
+    assert isinstance(locked, LockedVault)
+    with locked.authenticate(PasswordCredential("Bak!1")) as auth:
+        auth.decrypt_in_place(remove_meta=True)
+    assert not manifest_path(vault).exists()
+    assert not bak.exists()
+    assert (vault / "doc.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_recovery_key_saved_before_mid_encryption_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Even if encryption fails mid-way, the recovery sheet is already written and printed."""
+    vault = tmp_path / "fail_init"
+    vault.mkdir()
+    (vault / "file.txt").write_text("payload", encoding="utf-8")
+    rec_out = tmp_path / "safe_dir" / "recovery.txt"
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated ENOSPC mid-encrypt")
+
+    monkeypatch.setattr("privvault.state.encrypt_file_in_place", _boom)
+    rc = main(
+        [
+            "encrypt",
+            str(vault),
+            "--password",
+            "Crash!1",
+            "--recovery-out",
+            str(rec_out),
+            "--sequential",
+        ]
+    )
+    assert rc != 0
+    assert rec_out.is_file()
+    out = capsys.readouterr().out
+    assert "FAILOVER RECOVERY KEY" in out
+
+
+def test_ansi_sanitization_strict_vault_id_kdf_caps_and_depth_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from privvault.strategies.kdf import (
+        MAX_ARGON2_MEMORY_COST,
+        MAX_ARGON2_PARALLELISM,
+        MAX_ARGON2_TIME_COST,
+    )
+
+    # Tightened Argon2id DoS caps
+    assert MAX_ARGON2_MEMORY_COST == 1024 * 1024
+    assert MAX_ARGON2_TIME_COST == 20
+    assert MAX_ARGON2_PARALLELISM == 16
+
+    # ANSI & OSC 52 escape sanitization
+    dirty = "safe\x1b[31mRED\x1b[0m\x1b]52;c;cHdu\x07\x00end"
+    cleaned = sanitize_terminal_text(dirty)
+    assert "\x1b" not in cleaned
+    assert "\x07" not in cleaned
+    assert "\x00" not in cleaned
+    assert cleaned == "safeRED?end"
+
+    # Strict hex vault_id rejects ANSI-injected vault_id
+    vault = tmp_path / "bad_id"
+    vault.mkdir()
+    manifest_path(vault).write_text(
+        '{"version":2,"vault_id":"\\u001b]52;c;evil\\u0007","state":"locked",'
+        '"naming_mode":"obfuscated","chunk_size":65536,"slots":{},"hmac_sha256":""}',
+        encoding="utf-8",
+    )
+    with pytest.raises(FormatError, match="vault_id"):
+        read_manifest(vault)
+
+    # Deep-tree depth guard
+    deep = tmp_path / "deep_vault"
+    nested = deep / "a" / "b" / "c" / "d"
+    nested.mkdir(parents=True)
+    (nested / "x.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr("privvault.path_safety.MAX_VAULT_DEPTH", 2)
+    with pytest.raises(PathSafetyError, match="nesting depth"):
+        list(walk_vault_regular_files(deep))
+
+    # open_no_follow rejects symlinks
+    target = tmp_path / "real.txt"
+    target.write_text("real", encoding="utf-8")
+    link = tmp_path / "sym.txt"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        return
+    with pytest.raises(PathSafetyError, match="symlink"):
+        open_no_follow(link)
+
+
+def test_tree_digest_not_bypassed_by_dummy_file_and_staged_rekey_crash_safe(
+    tmp_path: Path,
+    fast_kdf: Argon2idStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dropping a dummy file cannot bypass tree_digest; mid-rekey failure leaves vault intact."""
+    vault = tmp_path / "hard_vault"
+    vault.mkdir()
+    (vault / "a.txt").write_text("alpha", encoding="utf-8")
+    (vault / "b.txt").write_text("beta", encoding="utf-8")
+
+    init = UninitializedDir(vault).init_and_lock("Old!1", kdf_strategy=fast_kdf)
+
+    # 1. Two-phase staged rekey crash safety: fail on 2nd file -> all originals remain intact
+    from privvault.file_format import rekey_encrypted_file as orig_rekey
+
+    calls = 0
+
+    def _fail_second(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated ENOSPC on second file")
+        return orig_rekey(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("privvault.state.rekey_encrypted_file", _fail_second)
+    with (
+        init.vault.authenticate(PasswordCredential("Old!1")) as auth,
+        pytest.raises(OSError, match="simulated ENOSPC"),
+    ):
+        auth.rekey_password("New!2", kdf_strategy=fast_kdf)
+    monkeypatch.setattr("privvault.state.rekey_encrypted_file", orig_rekey)
+
+    # Vault must still verify cleanly under Old!1 with zero leftover staged temp files
+    with init.vault.authenticate(PasswordCredential("Old!1")) as auth:
+        auth.verify_all()
+
+    # 2. Deleted primary manifest with backup present is detected and restorable via CLI
+    from privvault.state import get_vault_status
+
+    manifest_path(vault).unlink()
+    st_missing = get_vault_status(vault)
+    assert not st_missing.manifest_valid
+    assert st_missing.manifest_error is not None
+    assert "backup" in st_missing.manifest_error
+    with pytest.raises(FormatError, match="backup"):
+        inspect_vault(vault)
+    assert main(["recover", str(vault), "--restore-backup", "--quiet"]) == 0
+    assert manifest_path(vault).is_file()
+
+    # 3. Tree digest cannot be bypassed by deleting a .pvf AND adding a dummy plaintext file
+    pvfs = sorted(walk_vault_regular_files(vault))
+    pvfs[0].unlink()
+    (vault / "decoy.txt").write_text("decoy", encoding="utf-8")
+    locked = inspect_vault(vault)
+    assert isinstance(locked, LockedVault)
+    with (
+        locked.authenticate(PasswordCredential("Old!1")) as auth,
+        pytest.raises(IntegrityError, match="tree digest mismatch"),
+    ):
+        auth.decrypt_in_place()
+
+
+def test_open_no_follow_posix_branches_and_unlocked_rekey_leftover_pvf(
+    tmp_path: Path,
+    fast_kdf: Argon2idStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise POSIX O_NOFOLLOW branches on all OSes and unlocked-rekey leftover .pvf guard."""
+    import errno as _errno
+
+    orig_open = os.open
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"hello")
+
+    # Simulate POSIX O_NOFOLLOW support
+    monkeypatch.setattr(os, "O_NOFOLLOW", 0x20000, raising=False)
+    monkeypatch.setattr(_errno, "ELOOP", 40, raising=False)
+
+    with pytest.raises(ValueError, match="Unsupported mode"):
+        open_no_follow(sample, "wb")
+
+    def _raise_eloop(*_args: object, **_kwargs: object) -> int:
+        raise OSError(40, "Too many levels of symbolic links")
+
+    monkeypatch.setattr(os, "open", _raise_eloop)
+    with pytest.raises(PathSafetyError, match="Refusing to follow symlink"):
+        open_no_follow(sample, "rb")
+
+    opened_flags: list[int] = []
+
+    def _fake_os_open(path: str, flags: int, mode: int = 0o777) -> int:
+        opened_flags.append(flags)
+        return orig_open(path, (flags & ~0x20000) | getattr(os, "O_BINARY", 0), mode)
+
+    monkeypatch.setattr(os, "open", _fake_os_open)
+    for m in ("rb", "r+b", "a+b"):
+        with open_no_follow(sample, m) as fh:
+            assert fh is not None
+    assert len(opened_flags) == 3
+    monkeypatch.undo()
+
+    # UnlockedVault.rekey_password refuses if leftover .pvf files exist
+    vault = tmp_path / "leftover_vault"
+    vault.mkdir()
+    (vault / "doc.txt").write_text("hi", encoding="utf-8")
+    init = UninitializedDir(vault).init_and_lock("Pw!1", kdf_strategy=fast_kdf)
+    with init.vault.authenticate(PasswordCredential("Pw!1")) as auth:
+        unlocked = auth.decrypt_in_place().vault
+    assert isinstance(unlocked, UnlockedVault)
+    (vault / "orphan.pvf").write_bytes(b"stale")
+    with (
+        unlocked.authenticate(PasswordCredential("Pw!1")) as auth_u,
+        pytest.raises(InvalidStateTransitionError, match="Cannot rekey unlocked vault"),
+    ):
+        auth_u.rekey_password("Pw!2", kdf_strategy=fast_kdf)

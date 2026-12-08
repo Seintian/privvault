@@ -374,14 +374,14 @@ def test_cli_handles_media_disconnect_eio_during_manifest_read(
     assert main(["encrypt", str(vault), "--password", "UsbPass!1"]) == 0
     capsys.readouterr()
 
-    orig_open = Path.open
+    from privvault.path_safety import open_no_follow as orig_open_no_follow
 
-    def _raise_eio_on_manifest(self: Path, *args: object, **kwargs: object) -> object:
-        if self.name == ".privvault.meta":
-            raise OSError(errno.EIO, "Input/output error", str(self))
-        return orig_open(self, *args, **kwargs)  # type: ignore[call-overload]
+    def _raise_eio_on_manifest(path: Path) -> object:
+        if path.name == ".privvault.meta":
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return orig_open_no_follow(path)
 
-    monkeypatch.setattr(Path, "open", _raise_eio_on_manifest)
+    monkeypatch.setattr("privvault.manifest.open_no_follow", _raise_eio_on_manifest)
 
     # All commands that inspect the vault or read the manifest must return EXIT_IO_ERROR
     # with a clear removable/locked media disconnect message and no raw traceback.

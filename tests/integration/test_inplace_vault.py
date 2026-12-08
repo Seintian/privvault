@@ -233,7 +233,7 @@ def test_crash_resume_idempotency_for_encrypt_and_decrypt(
     locked_state = inspect_vault(root)
     assert isinstance(locked_state, LockedVault)
     with locked_state.authenticate(PasswordCredential("pw")) as auth_l:
-        unlock_res = auth_l.decrypt_in_place(executor=SequentialExecutor())
+        unlock_res = auth_l.decrypt_in_place(executor=SequentialExecutor(), force=True)
         # Should have skipped `extra.txt` and decrypted the remaining 5 `.pvf` files!
         assert unlock_res.summary.files_skipped == 1
         assert unlock_res.summary.files_processed == len(expected) - 1
