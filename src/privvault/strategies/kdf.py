@@ -23,9 +23,9 @@ DEFAULT_ARGON2_TIME_COST = 3
 DEFAULT_ARGON2_PARALLELISM = 4
 
 # Conservative upper bounds to prevent OOM / CPU DoS from untrusted `.privvault.meta` files
-MAX_ARGON2_MEMORY_COST = 4 * 1024 * 1024  # 4 GiB in KiB
-MAX_ARGON2_TIME_COST = 100
-MAX_ARGON2_PARALLELISM = 64
+MAX_ARGON2_MEMORY_COST = 1024 * 1024  # 1 GiB in KiB
+MAX_ARGON2_TIME_COST = 20
+MAX_ARGON2_PARALLELISM = 16
 
 RECOVERY_HKDF_INFO = b"privvault:v2:recovery-kek"
 

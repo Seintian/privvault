@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import stat
@@ -16,9 +17,11 @@ from typing import BinaryIO
 from privvault.errors import InvalidStateTransitionError, PathSafetyError
 
 MANIFEST_FILENAME = ".privvault.meta"
+MANIFEST_BACKUP_FILENAME = ".privvault.meta.bak"
 LOCK_FILENAME = ".privvault.lock"
 TEMP_FILE_PREFIX = ".pv.tmp."
 ENCRYPTED_SUFFIX = ".pvf"
+MAX_VAULT_DEPTH = 128
 
 # Cross-platform conservative filename guards (Windows reserved devices & forbidden chars)
 _WINDOWS_RESERVED_DEVICES = frozenset(
@@ -100,7 +103,7 @@ def _validate_filename_component(name: str, *, allow_dot_manifest: bool = False)
         raise PathSafetyError(f"Filename must not contain path separators: {name!r}")
     if name in (".", ".."):
         raise PathSafetyError(f"Filename attempts directory traversal: {name!r}")
-    if not allow_dot_manifest and name == MANIFEST_FILENAME:
+    if not allow_dot_manifest and name in (MANIFEST_FILENAME, MANIFEST_BACKUP_FILENAME):
         raise PathSafetyError(f"Filename collides with reserved vault manifest: {name!r}")
     if name == LOCK_FILENAME:
         raise PathSafetyError(f"Filename collides with reserved vault lock file: {name!r}")
@@ -198,9 +201,47 @@ def is_manifest_file(filename: str) -> bool:
     return filename == MANIFEST_FILENAME
 
 
+def is_manifest_backup_file(filename: str) -> bool:
+    """Return True if `filename` is the automatic backup vault manifest."""
+    return filename == MANIFEST_BACKUP_FILENAME
+
+
 def is_lock_file(filename: str) -> bool:
     """Return True if `filename` is the vault exclusive lock file."""
     return filename == LOCK_FILENAME
+
+
+def open_no_follow(
+    path: Path,
+    mode: str = "rb",
+    *,
+    buffering: int = -1,
+) -> BinaryIO:
+    """Open `path` for binary I/O while refusing symlinks atomically (`O_NOFOLLOW` on POSIX)."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if o_nofollow:
+        if mode == "rb":
+            flags = os.O_RDONLY | o_nofollow
+        elif mode == "r+b":
+            flags = os.O_RDWR | o_nofollow
+        elif mode == "a+b":
+            flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | o_nofollow
+        else:
+            raise ValueError(f"Unsupported mode for open_no_follow: {mode!r}")
+        try:
+            fd = os.open(str(path), flags, 0o600)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", None):
+                raise PathSafetyError(f"Refusing to follow symlink on open: {path}") from exc
+            raise
+        try:
+            return os.fdopen(fd, mode, buffering=buffering)  # type: ignore[return-value]
+        except BaseException:
+            os.close(fd)
+            raise
+    if path.is_symlink():
+        raise PathSafetyError(f"Refusing to follow symlink on open: {path}")
+    return path.open(mode, buffering=buffering)  # type: ignore[return-value]
 
 
 def _is_windows() -> bool:
@@ -356,7 +397,7 @@ def secure_unlink_file(path: Path, *, shred: bool = False, missing_ok: bool = Fa
 
     zero_block = bytes(_SHRED_CHUNK_SIZE)
     try:
-        with path.open("r+b", buffering=0) as f_wipe:
+        with open_no_follow(path, "r+b", buffering=0) as f_wipe:
             fd = f_wipe.fileno()
             remaining = os.fstat(fd).st_size
             f_wipe.seek(0)
@@ -381,7 +422,7 @@ def vault_lock(vault_root: Path) -> Iterator[Path]:
     if lock_path.is_symlink():
         raise PathSafetyError(f"Vault lock file must not be a symlink: {lock_path}")
 
-    f_lock = lock_path.open("a+b")
+    f_lock = open_no_follow(lock_path, "a+b")
     locked = False
     try:
         fd = f_lock.fileno()
@@ -444,7 +485,12 @@ def detect_cloud_sync_hazards(vault_root: Path) -> list[str]:
 
     # Check top-level and nested entries in vault_root for cloud conflict files.
     if resolved.is_dir():
-        for _dirpath, _dirnames, filenames in os.walk(resolved, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
+            current = Path(dirpath)
+            if len(current.relative_to(resolved).parts) > MAX_VAULT_DEPTH:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames if not _is_symlink_or_junction(current / d)]
             for fname in filenames:
                 if _CLOUD_CONFLICT_RE.search(fname):
                     hazards.append(f"Cloud-sync conflict file detected: {fname!r}.")
@@ -570,6 +616,11 @@ def cleanup_stale_temp_files(vault_root: Path) -> int:
     removed = 0
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         current = Path(dirpath)
+        rel_depth = len(current.relative_to(root_resolved).parts)
+        if rel_depth > MAX_VAULT_DEPTH:
+            raise PathSafetyError(
+                f"Directory nesting depth {rel_depth} exceeds maximum allowed ({MAX_VAULT_DEPTH})."
+            )
         safe_dirnames: list[str] = []
         for dname in dirnames:
             dpath = current / dname
@@ -612,6 +663,11 @@ def walk_vault_regular_files(
 
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         current = Path(dirpath)
+        rel_depth = len(current.relative_to(root_resolved).parts)
+        if rel_depth > MAX_VAULT_DEPTH:
+            raise PathSafetyError(
+                f"Directory nesting depth {rel_depth} exceeds maximum allowed ({MAX_VAULT_DEPTH})."
+            )
         dirnames.sort()
         filenames.sort()
 
@@ -630,7 +686,9 @@ def walk_vault_regular_files(
             if fpath.is_symlink():
                 assert_within_vault(fpath, root_resolved, root_resolved=root_resolved)
                 continue
-            if current == root_resolved and (is_manifest_file(fname) or is_lock_file(fname)):
+            if current == root_resolved and (
+                is_manifest_file(fname) or is_manifest_backup_file(fname) or is_lock_file(fname)
+            ):
                 continue
             if is_temp_file(fname):
                 if cleanup_temps and fpath.is_file():
