@@ -23,6 +23,7 @@ from privvault.path_safety import (
     assert_within_vault,
     atomic_target,
     normalize_relative_path,
+    open_no_follow,
     secure_unlink_file,
     unlink_file_safe,
     validate_safe_filename,
@@ -230,6 +231,37 @@ def _restore_file_attributes(target_path: Path, meta: FileMetadata) -> None:
             os.utime(target_path, ns=(meta.mtime_ns, meta.mtime_ns))
 
 
+def compute_vault_tree_digest(
+    vault_root: Path,
+    enc_paths: list[Path],
+    *,
+    root_resolved: Path | None = None,
+) -> str:
+    """Compute a canonical SHA-256 digest over sorted `(rel_path, header_hash)` of all `.pvf`s.
+
+    Authenticated in `.privvault.meta` so an active adversary cannot silently delete,
+    inject, or roll back individual `.pvf` files without failing verify/decrypt.
+    """
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    entries: list[tuple[str, bytes]] = []
+    for enc_path in enc_paths:
+        resolved = assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+        rel = resolved.relative_to(resolved_root).as_posix()
+        with open_no_follow(enc_path) as f_in:
+            header = read_file_header(f_in)
+        entries.append((rel, header.header_hash))
+    entries.sort(key=lambda item: item[0])
+
+    h = hashlib.sha256()
+    h.update(b"privvault:v2:tree")
+    for rel, header_hash in entries:
+        rel_bytes = rel.encode("utf-8")
+        h.update(struct.pack(">I", len(rel_bytes)))
+        h.update(rel_bytes)
+        h.update(header_hash)
+    return h.hexdigest()
+
+
 def peek_encrypted_file_metadata(
     enc_path: Path,
     vault_root: Path,
@@ -241,7 +273,7 @@ def peek_encrypted_file_metadata(
     try:
         resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
         assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
-        with enc_path.open("rb") as f_in:
+        with open_no_follow(enc_path) as f_in:
             header = read_file_header(f_in)
             with derive_file_subkey(dek, header.file_salt) as subkey:
                 return _decrypt_and_validate_metadata(
@@ -271,7 +303,7 @@ def encrypt_file_in_place(
     rel_path = normalize_relative_path(file_resolved.relative_to(resolved_root).as_posix())
     original_name = validate_safe_filename(file_path.name)
 
-    st = file_path.stat()
+    st = os.lstat(file_path)
     meta = FileMetadata(
         name=original_name,
         rel_path=rel_path,
@@ -320,7 +352,7 @@ def encrypt_file_in_place(
 
         with (
             atomic_target(target_path, allow_overwrite=False) as f_out,
-            file_path.open("rb") as f_in,
+            open_no_follow(file_path) as f_in,
         ):
             f_out.write(fixed_header)
             f_out.write(enc_meta)
@@ -352,7 +384,7 @@ def decrypt_file_in_place(
     resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
     assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
 
-    f_in = enc_path.open("rb")
+    f_in = open_no_follow(enc_path)
     try:
         header = read_file_header(f_in)
         with derive_file_subkey(dek, header.file_salt) as subkey:
@@ -410,7 +442,7 @@ def verify_encrypted_file(
     resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
     assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
 
-    with enc_path.open("rb") as f_in:
+    with open_no_follow(enc_path) as f_in:
         header = read_file_header(f_in)
         with derive_file_subkey(dek, header.file_salt) as subkey:
             meta = _decrypt_and_validate_metadata(
@@ -445,12 +477,18 @@ def rekey_encrypted_file(
     cipher: CipherStrategy,
     *,
     root_resolved: Path | None = None,
+    staged_target: Path | None = None,
 ) -> FileOpResult:
-    """Atomically re-encrypt a `.pvf` file under `new_dek` without writing plaintext to disk."""
+    """Atomically re-encrypt a `.pvf` file under `new_dek` without writing plaintext to disk.
+
+    When `staged_target` is provided, writes the re-encrypted `.pvf` to `staged_target`
+    leaving `enc_path` untouched for crash-safe two-phase vault rekeying.
+    """
     resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
     assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+    dest_path = staged_target if staged_target is not None else enc_path
 
-    f_in = enc_path.open("rb")
+    f_in = open_no_follow(enc_path)
     try:
         old_header = read_file_header(f_in)
         new_file_salt = os.urandom(SALT_SIZE)
@@ -489,7 +527,7 @@ def rekey_encrypted_file(
             )
             new_header_hash = hashlib.sha256(new_fixed_header + new_enc_meta).digest()
 
-            with atomic_target(enc_path, allow_overwrite=True) as f_out:
+            with atomic_target(dest_path, allow_overwrite=(staged_target is None)) as f_out:
                 f_out.write(new_fixed_header)
                 f_out.write(new_enc_meta)
                 if isinstance(cipher, Aes256GcmChunkCipher):
@@ -529,7 +567,7 @@ def rekey_encrypted_file(
 
     return FileOpResult(
         source_path=enc_path,
-        target_path=enc_path,
+        target_path=dest_path,
         chunk_count=stats.chunk_count,
         plaintext_bytes=stats.total_plaintext_bytes,
     )
