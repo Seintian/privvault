@@ -213,6 +213,11 @@ def encrypt_file_in_place(
 
     # AES-256-GCM ciphertext length is always plaintext length + 16-byte tag.
     enc_meta_len = len(meta_json) + 16
+    if enc_meta_len > MAX_ENC_META_SIZE:
+        raise FormatError(
+            f"Encrypted file metadata length {enc_meta_len} exceeds maximum allowed "
+            f"size ({MAX_ENC_META_SIZE} bytes)."
+        )
     fixed_header = _FILE_HEADER_STRUCT.pack(
         PVF_MAGIC,
         PVF_VERSION,
@@ -230,11 +235,11 @@ def encrypt_file_in_place(
         target_name = naming.encrypted_name(original_name)
         target_path = file_path.parent / target_name
         if naming.mode == "obfuscated":
-            # Ensure obfuscated name doesn't accidentally collide with an existing file.
-            while target_path.exists():
+            # Ensure obfuscated name doesn't accidentally collide with an existing file or symlink.
+            while target_path.exists() or target_path.is_symlink():
                 target_name = naming.encrypted_name(original_name)
                 target_path = file_path.parent / target_name
-        elif target_path.exists():
+        elif target_path.exists() or target_path.is_symlink():
             raise FileExistsError(
                 f"Refusing to overwrite existing encrypted file during encrypt: {target_path}"
             )
@@ -270,7 +275,11 @@ def decrypt_file_in_place(
     All metadata and chunk authentication tags are verified BEFORE the plaintext file
     replaces the encrypted file on disk. On any failure, `enc_path` is left untouched.
     """
-    with enc_path.open("rb") as f_in:
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+
+    f_in = enc_path.open("rb")
+    try:
         header = read_file_header(f_in)
         with derive_file_subkey(dek, header.file_salt) as subkey:
             meta = _decrypt_and_validate_metadata(
@@ -278,16 +287,19 @@ def decrypt_file_in_place(
                 subkey,
                 vault_root,
                 enc_path=enc_path,
-                root_resolved=root_resolved,
+                root_resolved=resolved_root,
             )
             restored_name = naming.resolve_decrypted_name(enc_path.name, meta.name)
             target_path = enc_path.parent / restored_name
-            if target_path != enc_path and target_path.exists():
+            same_path = target_path == enc_path or (
+                target_path.exists() and target_path.samefile(enc_path)
+            )
+            if not same_path and (target_path.exists() or target_path.is_symlink()):
                 raise FileExistsError(
                     f"Refusing to overwrite existing file during decrypt: {target_path}"
                 )
 
-            with atomic_target(target_path, allow_overwrite=(target_path == enc_path)) as f_out:
+            with atomic_target(target_path, allow_overwrite=same_path) as f_out:
                 stats = cipher.decrypt_stream(
                     f_in,
                     f_out,
@@ -296,8 +308,13 @@ def decrypt_file_in_place(
                     header.base_nonce,
                     max_chunk_size=header.chunk_size,
                 )
+                # Close read handle before atomic replacement (required on Windows if same_path).
+                f_in.close()
+    finally:
+        f_in.close()
 
-    unlink_file_safe(enc_path)
+    if not same_path:
+        unlink_file_safe(enc_path)
     return FileOpResult(
         source_path=enc_path,
         target_path=target_path,
@@ -315,6 +332,9 @@ def verify_encrypted_file(
     root_resolved: Path | None = None,
 ) -> FileOpResult:
     """Verify a `.pvf` file's header, metadata, and every chunk's AEAD tag without writing disk."""
+    resolved_root = root_resolved if root_resolved is not None else vault_root.resolve()
+    assert_within_vault(enc_path, vault_root, root_resolved=resolved_root)
+
     with enc_path.open("rb") as f_in:
         header = read_file_header(f_in)
         with derive_file_subkey(dek, header.file_salt) as subkey:
@@ -323,7 +343,7 @@ def verify_encrypted_file(
                 subkey,
                 vault_root,
                 enc_path=enc_path,
-                root_resolved=root_resolved,
+                root_resolved=resolved_root,
             )
             stats = cipher.decrypt_stream(
                 f_in,
