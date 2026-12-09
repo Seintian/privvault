@@ -1,0 +1,79 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot-auto-merge:
+    name: Auto-merge safe Dependabot updates
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge for safe updates
+        id: automerge
+        if: >-
+          steps.metadata.outputs.maintainer-changes != 'true' &&
+          (
+            (
+              steps.metadata.outputs.package-ecosystem == 'github-actions' &&
+              (
+                steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+                steps.metadata.outputs.update-type == 'version-update:semver-patch'
+              )
+            ) ||
+            (
+              steps.metadata.outputs.package-ecosystem == 'uv' &&
+              (
+                steps.metadata.outputs.dependency-type == 'direct:development' ||
+                steps.metadata.outputs.dependency-type == 'indirect' ||
+                steps.metadata.outputs.dependency-group == 'dev-dependencies' ||
+                steps.metadata.outputs.dependency-group == 'transitive-dependencies'
+              ) &&
+              (
+                steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+                steps.metadata.outputs.update-type == 'version-update:semver-patch'
+              )
+            ) ||
+            (
+              steps.metadata.outputs.package-ecosystem == 'uv' &&
+              steps.metadata.outputs.update-type == 'version-update:semver-patch'
+            )
+          )
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEP_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          gh pr merge --auto --squash "$PR_URL"
+          echo "Auto-merge (squash) enabled for $DEP_NAMES ($UPDATE_TYPE)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Flag updates requiring manual review
+        if: steps.automerge.outcome == 'skipped'
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEP_TYPE: ${{ steps.metadata.outputs.dependency-type }}
+          MAINTAINER_CHANGES: ${{ steps.metadata.outputs.maintainer-changes }}
+        run: |
+          gh pr edit "$PR_URL" --add-label "manual-review"
+          {
+            echo "### Manual review required"
+            echo "- **Update type:** \`$UPDATE_TYPE\`"
+            echo "- **Dependency type:** \`$DEP_TYPE\`"
+            echo "- **Maintainer changes:** \`$MAINTAINER_CHANGES\`"
+          } >> "$GITHUB_STEP_SUMMARY"
