@@ -1,5 +1,8 @@
 """privvault: Production-grade in-place recursive folder encryption engine and CLI."""
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from privvault.errors import (
     AuthenticationError,
     FormatError,
@@ -9,6 +12,7 @@ from privvault.errors import (
     PrivVaultError,
     RecoveryKeyError,
 )
+from privvault.manifest import restore_manifest_from_backup
 from privvault.secret import SecretBytes
 from privvault.state import (
     AuthenticatedLockedVault,
@@ -22,6 +26,7 @@ from privvault.state import (
     ProgressCallback,
     RecoveryCredential,
     RecoveryRotationResult,
+    RekeyResult,
     UninitializedDir,
     UnlockedVault,
     UnlockResult,
@@ -31,7 +36,10 @@ from privvault.state import (
     inspect_vault,
 )
 
-__version__ = "0.2.0"
+try:
+    __version__ = _pkg_version("privvault")
+except PackageNotFoundError:  # pragma: no cover - uninstalled source fallback
+    __version__ = "0.2.0"
 
 __all__ = [
     "AuthenticatedLockedVault",
@@ -52,6 +60,7 @@ __all__ = [
     "RecoveryCredential",
     "RecoveryKeyError",
     "RecoveryRotationResult",
+    "RekeyResult",
     "SecretBytes",
     "UninitializedDir",
     "UnlockResult",
@@ -61,4 +70,5 @@ __all__ = [
     "__version__",
     "get_vault_status",
     "inspect_vault",
+    "restore_manifest_from_backup",
 ]
