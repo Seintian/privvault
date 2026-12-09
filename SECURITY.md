@@ -26,3 +26,12 @@ Instead, report it privately via GitHub Security Advisories (or contact the repo
 - **Copy-on-Write (CoW) filesystems & SSD wear leveling**: On Linux Btrfs, `privvault` attempts best-effort `FS_NOCOW_FL` on new temp files, and `--shred` performs a NIST SP 800-88 single zero pass + `fsync` before unlinking plaintext originals. However, neither user-space zeroing nor `FS_NOCOW_FL` can guarantee physical erasure on SSDs (FTL wear leveling) or CoW snapshots (Btrfs/ZFS/APFS); use Full Disk Encryption (LUKS/FileVault/BitLocker) for physical-media confidentiality.
 - **Python memory zeroization limits**: `SecretBytes` explicitly overwrites its internal `bytearray` on exit, but CPython's immutable `bytes` objects passed into C crypto libraries and garbage-collected strings (such as CLI passwords) cannot be deterministically scrubbed from process memory.
 - **CLI flag exposure**: Passing `--password`, `--new-password`, or `--recovery-key` on the command line may expose secrets in process listings (`ps`) and shell history. Prefer interactive prompts, `--password-stdin` / `--new-password-stdin` / `--recovery-key-stdin`, or environment variables on shared systems.
+
+## Supply-Chain & Release Verification
+
+- All GitHub Actions workflows enforce full 40-character commit SHA pinning (enforced server-side via repository Actions permissions), and CI verifies `uv` binary checksums (`require-checksums: true`) plus SHA-256 package hashes from `uv.lock`.
+- Tagged releases (`v*.*.*`) publish `SHA256SUMS.txt` alongside GitHub Artifact Build Provenance attestations (`actions/attest-build-provenance`), which can be verified with:
+  ```bash
+  sha256sum -c SHA256SUMS.txt
+  gh attestation verify privvault-*.whl --repo Seintian/privvault
+  ```
