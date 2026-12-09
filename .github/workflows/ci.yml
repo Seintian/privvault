@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,13 +33,15 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "latest-known"
+          require-checksums: true
           enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Sync dependencies
-        run: uv sync --frozen --python ${{ matrix.python-version }}
+      - name: Sync dependencies (hash-verified lockfile)
+        run: uv sync --locked --python ${{ matrix.python-version }}
 
       - name: Ruff lint
         run: uv run --python ${{ matrix.python-version }} ruff check .
@@ -62,10 +67,15 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "latest-known"
+          require-checksums: true
           enable-cache: true
 
       - name: Build sdist and wheel
         run: uv build
 
+      - name: Export hash-pinned runtime requirements
+        run: uv export --locked --no-dev --no-emit-project --format requirements.txt -o requirements-prod.txt
+
       - name: Smoke test installed wheel CLI
-        run: uv run --isolated --no-project --with dist/*.whl privvault --version
+        run: uv run --isolated --no-project --with-requirements requirements-prod.txt --with dist/*.whl privvault --version
