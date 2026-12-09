@@ -80,12 +80,12 @@ privvault recover /path/to/secrets
 
 | Command | Description |
 | --- | --- |
-| `privvault encrypt <folder> [--keep-names] [--recovery-out <file>] [--sequential] [--workers N] [-q]` | Initializes `.privvault.meta` (for new folders) or authenticates an `unlocked` vault, then recursively encrypts plaintext files in-place with crash-safe atomic replacement. |
-| `privvault decrypt <folder> [--use-recovery] [--remove-meta] [--sequential] [--workers N] [-q]` | Verifies and decrypts all `.pvf` files in-place back to their original filenames and contents, updating `.privvault.meta` to `unlocked` (or removing it with `--remove-meta`). |
-| `privvault verify <folder> [--use-recovery] [--sequential] [--workers N] [-q]` | Authenticates `.privvault.meta` HMAC and verifies every `.pvf` file's metadata, directory binding, and chunk AEAD tags without modifying disk. |
-| `privvault passwd <folder> [--use-recovery] [-q]` | Rotates Key Slot 1 with a fresh Argon2id salt/KEK in-place without re-encrypting any files. |
-| `privvault rotate-recovery <folder> [--use-recovery] [--recovery-out <file>] [-q]` | Rotates Key Slot 2 with a fresh 256-bit recovery key in-place without re-encrypting any files. |
-| `privvault recover <folder> [--action decrypt\|reset-password] [--remove-meta] [-q]` | Failover recovery using the 256-bit recovery key: decrypt in-place or reset the password. |
+| `privvault encrypt <folder> [--keep-names] [--recovery-out <file>] [--shred] [--force] [--sequential] [--workers N] [-q]` | Initializes `.privvault.meta` (for new folders) or authenticates an `unlocked` vault, then recursively encrypts plaintext files in-place with crash-safe atomic replacement. `--shred` overwrites plaintext originals with a NIST SP 800-88 single zero pass + `fsync` before unlinking. |
+| `privvault decrypt <folder> [--use-recovery] [--remove-meta] [--force] [--sequential] [--workers N] [-q]` | Verifies the manifest HMAC, optional `tree_digest`, and all `.pvf` AEAD tags, then decrypts files in-place back to their original filenames and contents, updating `.privvault.meta` to `unlocked` (or removing it with `--remove-meta`). |
+| `privvault verify <folder> [--use-recovery] [--sequential] [--workers N] [-q]` | Authenticates `.privvault.meta` HMAC, checks the `tree_digest` against the on-disk `.pvf` set, and verifies every `.pvf` file's metadata, directory binding, and chunk AEAD tags without modifying disk. |
+| `privvault passwd <folder> [--use-recovery] [--rekey] [--recovery-out <file>] [--force] [--sequential] [--workers N] [-q]` | Rotates Key Slot 1 with a fresh Argon2id salt/KEK in-place without re-encrypting files, or with `--rekey` generates a new Master DEK + recovery key and performs a crash-safe two-phase staged re-encryption of all `.pvf` files. |
+| `privvault rotate-recovery <folder> [--use-recovery] [--recovery-out <file>] [--force] [-q]` | Rotates Key Slot 2 with a fresh 256-bit recovery key in-place without re-encrypting any files. |
+| `privvault recover <folder> [--action decrypt\|reset-password] [--restore-backup] [--remove-meta] [--force] [-q]` | Failover recovery using the 256-bit recovery key: decrypt in-place, reset the password, or restore a missing/corrupted `.privvault.meta` from `.privvault.meta.bak` (`--restore-backup`). |
 | `privvault status <folder> [--json]` | Reports vault state (`uninitialized`, `locked`, `unlocked`), vault ID, naming strategy, encrypted/plaintext file counts, and manifest structural integrity without requiring a password. |
 
 For non-interactive automation, prefer `--password-stdin` / `--recovery-key-stdin` or `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables. Avoid `--password` / `--recovery-key` CLI flags on shared multi-user machines, as arguments can be visible in process listings and shell history.
@@ -109,7 +109,7 @@ For non-interactive automation, prefer `--password-stdin` / `--recovery-key-stdi
 - Each vault generates a fresh cryptographically random **256-bit Master DEK** held in `SecretBytes` (mutable `bytearray` explicitly zeroized on context exit).
 - **Key Slot 1 (`password`)**: Argon2id (`64 MiB` memory, `3` iterations, `4` lanes, 16-byte random salt) -> 256-bit KEK -> AES-256-GCM wraps the DEK with AAD binding slot type, `vault_id`, and KDF parameters.
 - **Key Slot 2 (`recovery`)**: 256-bit random Recovery Key formatted as 14 hyphen-separated Base32 groups (13 key groups + 1 20-bit SHA-256 checksum group) -> HKDF-SHA256 -> 256-bit KEK -> AES-256-GCM wraps the same DEK.
-- **Manifest HMAC**: `.privvault.meta` is authenticated with `HMAC-SHA256(DEK, ...)` over all fields (`version`, `vault_id`, `state`, `naming_mode`, `chunk_size`, `slots`). Rotating the password only rewraps Slot 1 and recomputes the manifest HMAC—no files are re-encrypted.
+- **Manifest HMAC & Backup**: `.privvault.meta` is authenticated with `HMAC-SHA256(DEK, ...)` over all fields (`version`, `vault_id`, `state`, `naming_mode`, `chunk_size`, `slots`, and `tree_digest`). Each manifest update also maintains a `.privvault.meta.bak` backup (restorable via `privvault recover --restore-backup`), and mutating operations acquire an exclusive `.privvault.lock` process lock. Rotating only the password rewraps Slot 1 and recomputes the manifest HMAC without re-encrypting files; `passwd --rekey` performs a two-phase staged re-encryption under a fresh Master DEK and recovery key.
 
 ### 2. Per-File Streaming AEAD Format (`.pvf`)
 - Every regular file derives a unique **256-bit per-file subkey**:
@@ -119,7 +119,8 @@ For non-interactive automation, prefer `--password-stdin` / `--recovery-key-stdi
 - **Crash-Safe Atomic Replacement & Resume**:
   - Writes to a sibling `.pv.tmp.<rand>` file, flushes + `fsync`s, atomically moves into place (`os.replace`), and only then unlinks the replaced file.
   - Decryption verifies **all** chunk tags and EOF/no-trailing bytes before replacing any file on disk.
-  - Skips `.privvault.meta`, `.pv.tmp.*`, already-encrypted `.pvf` files during encrypt, and already-plaintext files during decrypt.
+  - Skips `.privvault.meta`, `.privvault.meta.bak`, `.privvault.lock`, `.pv.tmp.*`, already-encrypted `.pvf` files during encrypt, and already-plaintext files during decrypt.
+  - Guards against system paths, cloud-sync directories (overrideable with `--force`), symlink traversal (`O_NOFOLLOW` on POSIX), and terminal escape-sequence injection in filenames.
 
 ### 3. Type-State Pipeline & Strategy Pattern
 - **Type-State Pipeline** (`src/privvault/state.py`):
@@ -164,6 +165,7 @@ Every initialized vault contains a single manifest file at `<vault_dir>/.privvau
     }
   },
   "state": "locked",
+  "tree_digest": "<hex SHA-256 digest authenticating the locked .pvf file set>",
   "vault_id": "<32-hex 128-bit random vault identifier>",
   "version": 2
 }
@@ -176,6 +178,7 @@ Every initialized vault contains a single manifest file at `<vault_dir>/.privvau
 | `version` | Manifest schema version (`2`). |
 | `vault_id` | Random 128-bit hex identifier bound into every key slot's AES-GCM AAD to prevent cross-vault slot swapping. |
 | `state` | Current lifecycle state (`"locked"` or `"unlocked"`), enabling `privvault status` without a password. |
+| `tree_digest` | Optional SHA-256 digest over the sorted `(relative_path, header_hash)` pairs of all locked `.pvf` files, detecting whole-file deletion or omission attacks before decryption. |
 | `naming_mode` | Filename encryption strategy (`"obfuscated"` or `"suffix"`). |
 | `chunk_size` | Streaming AEAD plaintext chunk size in bytes (default `65536` = 64 KiB). |
 | `slots.password` | Argon2id parameters (`memory_cost`, `time_cost`, `parallelism`), random 16-byte `salt`, 12-byte `nonce`, and AES-256-GCM `wrapped_dek` (32-byte Master DEK + 16-byte GCM tag). |
