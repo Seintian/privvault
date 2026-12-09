@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -260,3 +261,89 @@ def test_cli_recover_unlocked_interactive_and_stdin_and_format_bytes(
     )
     assert not manifest_path(fresh).exists()
     assert main(["encrypt", str(fresh), "--password", "Pass!1", "--password-stdin"]) == 1
+
+
+def test_cli_new_password_stdin_passwd_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = tmp_path / "stdin_new_pw_vault"
+    vault.mkdir()
+    (vault / "doc.txt").write_text("confidential", encoding="utf-8")
+    rec_sheet = tmp_path / "rec.txt"
+
+    assert (
+        main(
+            [
+                "encrypt",
+                str(vault),
+                "--password",
+                "OldPass!1",
+                "--recovery-out",
+                str(rec_sheet),
+                "-q",
+            ]
+        )
+        == 0
+    )
+
+    rec_key = _extract_recovery_key(rec_sheet.read_text(encoding="utf-8"))
+
+    # Conflict check on passwd & recover
+    assert (
+        main(
+            [
+                "passwd",
+                str(vault),
+                "--password",
+                "OldPass!1",
+                "--new-password",
+                "NewPass!2",
+                "--new-password-stdin",
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "recover",
+                str(vault),
+                "--action",
+                "reset-password",
+                "--recovery-key",
+                rec_key,
+                "--new-password",
+                "NewPass!2",
+                "--new-password-stdin",
+            ]
+        )
+        == 1
+    )
+
+    # passwd with two-line stdin (--password-stdin + --new-password-stdin)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("OldPass!1\nNewPass!2\n"))
+    assert main(["passwd", str(vault), "--password-stdin", "--new-password-stdin", "-q"]) == 0
+    assert main(["verify", str(vault), "--password", "NewPass!2", "-q"]) == 0
+
+    # passwd with missing second line fails cleanly (never sets empty password)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("NewPass!2\n"))
+    assert main(["passwd", str(vault), "--password-stdin", "--new-password-stdin", "-q"]) == 1
+
+    # recover reset-password with two-line stdin (--recovery-key-stdin + --new-password-stdin)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{rec_key}\nResetPass!3\n"))
+    assert (
+        main(
+            [
+                "recover",
+                str(vault),
+                "--action",
+                "reset-password",
+                "--recovery-key-stdin",
+                "--new-password-stdin",
+                "-q",
+            ]
+        )
+        == 0
+    )
+    assert main(["decrypt", str(vault), "--password", "ResetPass!3", "-q"]) == 0
+    assert (vault / "doc.txt").read_text(encoding="utf-8") == "confidential"

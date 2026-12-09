@@ -491,12 +491,16 @@ def _cmd_passwd(args: argparse.Namespace) -> int:
         raise ValueError("--recovery-out on 'passwd' requires --rekey.")
     if recovery_out:
         _validate_recovery_out_path(Path(recovery_out), folder)
+    new_password_stdin = getattr(args, "new_password_stdin", False)
+    if args.new_password is not None and new_password_stdin:
+        raise ValueError("Cannot specify both --new-password and --new-password-stdin.")
 
     quiet = getattr(args, "quiet", False)
     credential = _resolve_credential(args, prompt_text="Enter current vault password: ")
     with state.authenticate(credential) as auth:
         new_password = _prompt_new_password(
             provided=args.new_password,
+            from_stdin=new_password_stdin,
             env_var="PRIVVAULT_NEW_PASSWORD",
             label="new vault password",
         )
@@ -605,6 +609,9 @@ def _cmd_recover(args: argparse.Namespace) -> int:
 
     if args.recovery_key is not None and getattr(args, "recovery_key_stdin", False):
         raise ValueError("Cannot specify both --recovery-key and --recovery-key-stdin.")
+    new_password_stdin = getattr(args, "new_password_stdin", False)
+    if args.new_password is not None and new_password_stdin:
+        raise ValueError("Cannot specify both --new-password and --new-password-stdin.")
     recovery_key = _prompt_recovery_key(
         provided=args.recovery_key,
         from_stdin=getattr(args, "recovery_key_stdin", False),
@@ -681,6 +688,7 @@ def _cmd_recover(args: argparse.Namespace) -> int:
         if action == "reset-password":
             new_password = _prompt_new_password(
                 provided=args.new_password,
+                from_stdin=new_password_stdin,
                 env_var="PRIVVAULT_NEW_PASSWORD",
                 label="new vault password",
             )
@@ -880,7 +888,18 @@ def build_parser() -> argparse.ArgumentParser:
         pw_help="Current vault password (prefer --password-stdin or PRIVVAULT_PASSWORD).",
         use_recovery_help="Authorize the password change using the failover recovery key.",
     )
-    p_pw.add_argument("--new-password", help="New vault password (for non-interactive automation).")
+    p_pw.add_argument(
+        "--new-password",
+        help="New vault password (prefer --new-password-stdin or PRIVVAULT_NEW_PASSWORD).",
+    )
+    p_pw.add_argument(
+        "--new-password-stdin",
+        action="store_true",
+        help=(
+            "Read the new vault password from stdin "
+            "(second line if combined with --password-stdin or --recovery-key-stdin)."
+        ),
+    )
     p_pw.add_argument(
         "--rekey",
         action="store_true",
@@ -958,7 +977,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read the failover recovery key from the first line of stdin.",
     )
-    p_rec.add_argument("--new-password", help="New password when resetting password.")
+    p_rec.add_argument(
+        "--new-password",
+        help=(
+            "New password when resetting password "
+            "(prefer --new-password-stdin or PRIVVAULT_NEW_PASSWORD)."
+        ),
+    )
+    p_rec.add_argument(
+        "--new-password-stdin",
+        action="store_true",
+        help=(
+            "Read the new password from stdin when resetting password "
+            "(second line if combined with --recovery-key-stdin)."
+        ),
+    )
     _add_execution_args(p_rec)
     _add_quiet_arg(p_rec)
     p_rec.set_defaults(func=_cmd_recover)

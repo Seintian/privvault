@@ -88,7 +88,7 @@ privvault recover /path/to/secrets
 | `privvault recover <folder> [--action decrypt\|reset-password] [--restore-backup] [--remove-meta] [--force] [-q]` | Failover recovery using the 256-bit recovery key: decrypt in-place, reset the password, or restore a missing/corrupted `.privvault.meta` from `.privvault.meta.bak` (`--restore-backup`). |
 | `privvault status <folder> [--json]` | Reports vault state (`uninitialized`, `locked`, `unlocked`), vault ID, naming strategy, encrypted/plaintext file counts, and manifest structural integrity without requiring a password. |
 
-For non-interactive automation, prefer `--password-stdin` / `--recovery-key-stdin` or `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables. Avoid `--password` / `--recovery-key` CLI flags on shared multi-user machines, as arguments can be visible in process listings and shell history.
+For non-interactive automation, prefer `--password-stdin`, `--new-password-stdin`, or `--recovery-key-stdin` (or `PRIVVAULT_PASSWORD`, `PRIVVAULT_NEW_PASSWORD`, and `PRIVVAULT_RECOVERY_KEY` environment variables). Avoid `--password`, `--new-password`, and `--recovery-key` CLI flags on shared multi-user machines, as arguments can be visible in process listings and shell history.
 
 ### Exit Codes
 
