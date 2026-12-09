@@ -28,6 +28,12 @@ dependencies = [
 [project.scripts]
 privvault = "privvault.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/Seintian/privvault"
+Repository = "https://github.com/Seintian/privvault"
+Issues = "https://github.com/Seintian/privvault/issues"
+Security = "https://github.com/Seintian/privvault/blob/main/SECURITY.md"
+
 [dependency-groups]
 dev = [
     "mypy>=1.11.0",

@@ -29,5 +29,7 @@ Thumbs.db
 *.pvault
 *.pvf
 .privvault.meta
+.privvault.meta.bak
+.privvault.lock
 .pv.tmp.*
 *recovery*.txt
